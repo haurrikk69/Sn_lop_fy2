@@ -1,0 +1,172 @@
+name: Snapchat Story Downloader
+
+on:
+  workflow_dispatch:
+
+jobs:
+  snap-dl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340   # Just under GitHub's 6-hour hard limit
+
+    steps:
+      # ── Setup ────────────────────────────────────────────────────────────────
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set date prefix
+        id: vars
+        run: echo "D=$(date -d 'yesterday' +'%d%m%y')" >> "$GITHUB_OUTPUT"
+        # Uses yesterday's date — e.g. if today is 170726, D=160726
+        # To hard-code: echo "D=160726" >> "$GITHUB_OUTPUT"
+
+      - name: Install snapchat-dl
+        run: pip install snapchat-dl --quiet
+
+      - name: Patch snapchat_dl module with modified version
+        run: |
+          SITE=$(python -c "import site; print(site.getsitepackages()[0])")
+          cp snapchat-dl_modify.py "$SITE/snapchat_dl/snapchat_dl.py"
+          echo "Patched: $SITE/snapchat_dl/snapchat_dl.py"
+
+      - name: Disk space before downloads
+        run: df -h .
+
+      # ── Downloads ─────────────────────────────────────────────────────────────
+
+      - name: Download – Mero Family
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_MERO_FAMILY }} \
+            -P "${{ steps.vars.outputs.D }} Mero Family"
+
+      - name: Download – Fav Girls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 4 \
+            ${{ secrets.USERNAMES_FAV_GIRLS }} \
+            -P "${{ steps.vars.outputs.D }} Fav Girls"
+
+      - name: Download – Girls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_GIRLS }} \
+            -P "${{ steps.vars.outputs.D }} Girls"
+
+      - name: Download – ARAB Femboy
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_ARAB_FEMBOY }} \
+            -P "${{ steps.vars.outputs.D }} ARAB Femboy"
+
+      - name: Download – skinnysmalls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_SKINNYSMALLS }} \
+            -P "${{ steps.vars.outputs.D }} skinnysmalls"
+
+      # ── Post-processing ───────────────────────────────────────────────────────
+
+      - name: Disk space after downloads
+        run: df -h .
+
+      - name: List downloaded folders
+        run: |
+          echo "=== Folders found ==="
+          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*"
+
+      - name: Zip downloaded folders
+        run: |
+          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*" \
+            -exec zip -r "{}.zip" "{}" \;
+          echo "=== ZIPs created ==="
+          ls -lh *.zip 2>/dev/null || echo "No zip files found"
+
+      # ── GoFile Upload ─────────────────────────────────────────────────────────
+
+      - name: Upload to GoFile – all groups except Fav Girls
+        run: |
+          upload_with_retry() {
+            local file="$1"
+            local max=5
+            local delay=30
+            for attempt in $(seq 1 $max); do
+              echo "  Attempt $attempt/$max..."
+              RESULT=$(curl -s --max-time 300 -X POST \
+                "https://upload.gofile.io/uploadFile" \
+                -F "token=${{ secrets.GOFILE_TOKEN }}" \
+                -F "file=@${file}")
+              STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
+              if [[ "$STATUS" == "ok" ]]; then
+                echo "  ✔ Done: $file"
+                return 0
+              fi
+              echo "  ✘ Failed (status=$STATUS)"
+              if [[ $attempt -lt $max ]]; then
+                echo "  Retrying in ${delay}s..."
+                sleep $delay
+                delay=$((delay * 2))
+              fi
+            done
+            echo "  ✘ All $max attempts failed: $file"
+            return 1
+          }
+
+          FAILED=0
+          for f in *.zip; do
+            [[ "$f" == *"Fav Girls"* ]] && continue
+            echo "──────────────────────────────────────"
+            echo "Uploading: $f"
+            upload_with_retry "$f" || FAILED=$((FAILED+1))
+          done
+          echo "══════════════════════════════════════"
+          echo "Non-Fav upload done. Failures: $FAILED"
+          [[ $FAILED -eq 0 ]]
+
+      - name: Upload to GoFile – Fav Girls (last)
+        run: |
+          upload_with_retry() {
+            local file="$1"
+            local max=5
+            local delay=30
+            for attempt in $(seq 1 $max); do
+              echo "  Attempt $attempt/$max..."
+              RESULT=$(curl -s --max-time 300 -X POST \
+                "https://upload.gofile.io/uploadFile" \
+                -F "token=${{ secrets.GOFILE_TOKEN }}" \
+                -F "file=@${file}")
+              STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
+              if [[ "$STATUS" == "ok" ]]; then
+                echo "  ✔ Done: $file"
+                return 0
+              fi
+              echo "  ✘ Failed (status=$STATUS)"
+              if [[ $attempt -lt $max ]]; then
+                echo "  Retrying in ${delay}s..."
+                sleep $delay
+                delay=$((delay * 2))
+              fi
+            done
+            echo "  ✘ All $max attempts failed: $file"
+            return 1
+          }
+
+          FAILED=0
+          for f in *.zip; do
+            [[ "$f" != *"Fav Girls"* ]] && continue
+            echo "──────────────────────────────────────"
+            echo "Uploading (Fav Girls): $f"
+            upload_with_retry "$f" || FAILED=$((FAILED+1))
+          done
+          echo "══════════════════════════════════════"
+          echo "Fav Girls upload done. Failures: $FAILED"
+          [[ $FAILED -eq 0 ]]
