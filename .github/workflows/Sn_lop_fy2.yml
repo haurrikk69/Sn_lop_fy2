@@ -1,4 +1,4 @@
-name: Snapchat Story Downloader
+name: Sn Downloader
 
 on:
   workflow_dispatch:
