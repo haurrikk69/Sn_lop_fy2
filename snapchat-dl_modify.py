@@ -1,72 +1,86 @@
-"""The Main Snapchat Downloader Class (patched).
+"""The Main Snapchat Downloader Class (patched, v3).
 
-Changes compared with the previous patched version
---------------------------------------------------
-* Snapchat is moving its website to the Next.js "App Router".  Pages served
-  that way have no <script id="__NEXT_DATA__"> block (the only thing the old
-  code looked for); the data sits in self.__next_f.push([1,"..."]) chunks.
-  Both page formats are handled now (the new one on a best-effort basis).
-* Page fetches have a timeout and are retried (alternating the /add/ and /@
-  profile URLs and the User-Agent), because Snapchat currently serves both
-  page formats.
-* When a page still cannot be used, one diagnostic line is logged (HTTP
-  status, title, size, page format ...) so the cause shows up in the log.
-* A failing username no longer kills the rest of the run.  After
-  MAX_CONSECUTIVE_FAILURES in a row the run stops with a clear error instead
-  of burning runner minutes.
+Drop-in replacement for ``snapchat_dl/snapchat_dl.py`` of snapchat-dl 2.0.1.
+
+What was wrong with the previous patched version
+------------------------------------------------
+Snapchat now serves profile pages in two formats:
+
+* old: a ``<script id="__NEXT_DATA__">`` JSON block (pageProps.story.snapList)
+* new: Next.js "App Router" pages.  No __NEXT_DATA__; everything sits in
+  ``self.__next_f.push([1,"..."])`` chunks.  In these pages
+  ``publicProfile.activeStory`` is only a SUMMARY of the current story
+  (lastSnapId, snapCount, postedAtMs, thumbnailUrl).  The snaps themselves are
+  in a separate ``sequence.items`` list elsewhere in the same page - the old
+  patch only looked inside ``activeStory`` and so never found them.
+
+What this version does
+----------------------
+* Reads both formats.  For the new one it finds the story's ``sequence.items``
+  list by matching it against the summary (last snap id / number of snaps).
+* If the profile page has no snaps, it also tries the page of the story's last
+  snap (/@user/<lastSnapId>).
+* "Profile not found" is a warning, not an error.  One bad username never
+  stops the run; only MAX_CONSECUTIVE_FAILURES unreadable pages in a row do.
+* Downloads are checked: failed files are logged and counted (the old code
+  swallowed download errors), and each user finishes before the next starts.
+* One summary line per run (also shown on the workflow run's Summary page).
+* If a story still cannot be found, ONE log line says what the page contains
+  and where the story's last snap id shows up, so it can be fixed quickly.
 """
 
+import atexit
 import concurrent.futures
 import json
 import os
 import random
 import re
 import time
-from urllib.parse import urlparse
+from datetime import datetime
+from datetime import timezone
+from urllib.parse import quote
 
 import requests
 from loguru import logger
 
-from snapchat_dl.downloader import download_url
 from snapchat_dl.utils import APIResponseError
 from snapchat_dl.utils import dump_response
 from snapchat_dl.utils import MEDIA_TYPE
 from snapchat_dl.utils import NoStoriesFound  # noqa: F401  (kept for compatibility)
-from snapchat_dl.utils import strf_time
 from snapchat_dl.utils import UserNotFoundError
 
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #
-PAGE_URLS = (
-    "https://www.snapchat.com/add/{}/",  # what this script has always used
-    "https://www.snapchat.com/@{}",  # canonical profile URL
-)
-FETCH_ATTEMPTS = 3  # page fetches per username before giving up
-FETCH_BACKOFF = (4, 12)  # seconds to wait before try 2 and try 3
-FETCH_TIMEOUT = (10, 30)  # (connect, read) timeout in seconds
-MAX_CONSECUTIVE_FAILURES = 5  # usernames in a row without a usable page -> stop
+BASE_URL = os.environ.get("SNAPCHAT_BASE_URL", "https://www.snapchat.com").rstrip("/")
+PAGE_PATHS = ("/@{}", "/add/{}/")  # profile page; the 2nd is an alias that redirects to the 1st
+PAGE_TIMEOUT = (10, 30)  # (connect, read) seconds for page requests
+MEDIA_TIMEOUT = (10, 60)  # same for media files
+TRIES = 3  # requests per username when Snapchat answers 403/429/5xx or nothing
+UNUSABLE_TRIES = 2  # requests per username when the page loads but has no usable data
+RETRY_WAIT = (4, 12)  # seconds to wait before try 2 and try 3
+MAX_CONSECUTIVE_FAILURES = 10  # usernames in a row with an unreadable page -> stop the run
+MAX_UNVERIFIED_SNAPS = 300  # a story list that cannot be verified is not trusted above this size
 
 USER_AGENTS = (
-    # try 1: the User-Agent that worked until now
+    # try 1: the User-Agent snapchat-dl has always used
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    # tries 2 and 3: newer browsers (bump the version now and then)
+    # try 2+: a newer browser
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
 )
+MEDIA_HEADERS = {"User-Agent": USER_AGENTS[0], "Referer": "https://www.snapchat.com/"}
 
 # --------------------------------------------------------------------------- #
 # Page parsing helpers
 # --------------------------------------------------------------------------- #
 # Old page format:  <script id="__NEXT_DATA__" type="application/json">{...}</script>
-# (any attribute order, extra attributes such as nonce/crossorigin, line breaks)
 _NEXT_DATA_RE = re.compile(
     r"""<script\b[^>]*\bid\s*=\s*["']?__NEXT_DATA__["']?[^>]*>(.*?)</script\s*>""",
     re.IGNORECASE | re.DOTALL,
 )
 
 # New page format (Next.js App Router / React Server Components "flight" data):
-#   self.__next_f.push([1,"<chunk>"])  ->  chunks joined together give rows
+#   self.__next_f.push([1,"<chunk>"])  ->  the chunks joined together give rows
 #   such as  1a:{...}\n  or  3:T1c,<28 bytes of text>  (length-prefixed rows
 #   are not newline-terminated).
 _FLIGHT_CHUNK_RE = re.compile(
@@ -76,8 +90,6 @@ _FLIGHT_CHUNK_RE = re.compile(
 _ROW_HEAD_RE = re.compile(rb"([0-9a-fA-F]+):")
 _ROW_SIZED_RE = re.compile(rb"([ATOoUSsLlGgMmV])([0-9a-fA-F]+),")
 _ROW_REF_RE = re.compile(r"^\$(?:L|@)?([0-9a-fA-F]+)$")
-_STORY_TIME_KEYS = ("postedAtMs", "timestampMs", "uploadTimestampMs", "lastUpdateTimestampMs")
-_PROBE_KEY_RE = re.compile(r"story|snap|playback|sequence|highlight|item|profile", re.IGNORECASE)
 
 
 def _extract_next_data(html):
@@ -137,9 +149,9 @@ def _flight_rows(html):
     return rows
 
 
-def _flight_walk(node, rows=None):
-    """Yield every dict below ``node``; with ``rows`` also follow "$<hex>" row references."""
-    seen, stack = set(), [node]
+def _flight_walk(node):
+    """Yield every dict below ``node`` (lists and dicts, any depth)."""
+    stack = [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, dict):
@@ -147,143 +159,260 @@ def _flight_walk(node, rows=None):
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
-        elif rows and isinstance(cur, str) and cur.startswith("$"):
-            ref = _ROW_REF_RE.match(cur)
-            if ref:
-                row_id = ref.group(1).lower()
-                if row_id in rows and row_id not in seen:
-                    seen.add(row_id)
-                    stack.append(rows[row_id])
 
 
-def _flight_story_time(story, rows):
-    """Best guess (unix seconds) for when the story was posted, or None."""
-    now = time.time()
-    for key in _STORY_TIME_KEYS:
-        for node in _flight_walk(story, rows):
-            try:
-                seconds = int(node.get(key)) / 1000.0
-            except (TypeError, ValueError):
-                continue
-            if now - 7 * 86400 <= seconds <= now + 86400:
-                return int(seconds)
-    return None
+def _unwrap(value):
+    """{"value": x} -> x (Snapchat wraps some scalars like that)."""
+    if isinstance(value, dict) and len(value) == 1 and "value" in value:
+        return value["value"]
+    return value
 
 
-def _flight_active_story(rows):
-    """Find the current public story in decoded App Router rows.
+def _deref(value, rows):
+    """Follow a "$<hex>" row reference; anything else is returned unchanged."""
+    if isinstance(value, str) and rows:
+        ref = _ROW_REF_RE.match(value)
+        if ref and ref.group(1).lower() in rows:
+            return rows[ref.group(1).lower()]
+    return value
 
-    Returns (state, items, posted_at):
-      "items"   - media found; ``items`` is a list of {kind, id, src}
-      "none"    - a public profile was found and it has no active story
-      "unknown" - page not recognised (no public profile / story without media)
-    """
-    profile_seen = unreadable = False
+
+def _as_int(value):
+    try:
+        return int(_unwrap(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _text(value):
+    """A usable string id, or "" ("$undefined" and other row markers are not ids)."""
+    value = _unwrap(value)
+    return value if isinstance(value, str) and not value.startswith("$") else ""
+
+
+def _media_item(item):
+    """{"kind","id","src",...} -> {"id","src","video"}; None if it is not a media item."""
+    if not isinstance(item, dict):
+        return None
+    src = item.get("src")
+    if isinstance(src, dict):
+        src = src.get("url") or src.get("value")
+    if not isinstance(src, str) or not src.startswith(("http://", "https://")):
+        return None
+    kind = str(item.get("kind") or "").lower()
+    video = kind == "video" or (kind != "image" and ".mp4" in src.split("?")[0].lower())
+    return {"id": _text(item.get("id")), "src": src, "video": video}
+
+
+def _same_id(a, b):
+    if not a or not b:
+        return False
+    return a == b or (min(len(a), len(b)) >= 12 and (a in b or b in a))
+
+
+def _find_profile(rows, username):
+    """The ``publicProfile`` dict of ``username`` (or the first one in the page)."""
+    first = None
     for row in rows.values():
         for node in _flight_walk(row):
-            if "publicProfile" in node:
-                profile_seen = True
-            if "activeStory" not in node:
+            profile = _deref(node.get("publicProfile"), rows)
+            if not isinstance(profile, dict):
                 continue
-            story = node["activeStory"]
-            if isinstance(story, str):
-                ref = _ROW_REF_RE.match(story)
-                if ref:
-                    story = rows.get(ref.group(1).lower())
-            if not story or story == "$undefined":
+            name = _unwrap(profile.get("username"))
+            if isinstance(name, str) and name.lower() == username.lower():
+                return profile
+            first = first or profile
+    return first
+
+
+def _find_sequences(rows):
+    """Every ``sequence.items`` list of media in the page: [{items, parent, seq}]."""
+    found, seen = [], set()
+    for row in rows.values():
+        for node in _flight_walk(row):
+            seq = _deref(node.get("sequence"), rows)
+            if not isinstance(seq, dict):
                 continue
-            for sub in _flight_walk(story, rows):
-                items = sub.get("items")
-                if isinstance(items, list) and any(isinstance(i, dict) and "src" in i for i in items):
-                    return "items", items, _flight_story_time(story, rows)
-            unreadable = True
-    if profile_seen and not unreadable:
-        return "none", [], None
-    return "unknown", [], None
+            raw = _deref(seq.get("items"), rows)
+            if not isinstance(raw, list):
+                continue
+            items = [m for m in (_media_item(_deref(i, rows)) for i in raw) if m]
+            if not items:
+                continue
+            key = (len(items), items[0]["src"], items[-1]["src"])
+            if key in seen:  # the same list appears again in another row
+                continue
+            seen.add(key)
+            found.append({"items": items, "parent": node, "seq": seq})
+    return found
+
+
+def _is_highlight(cand):
+    """True if a sequence belongs to a highlight / spotlight rather than the current story."""
+    for node in (cand["parent"], cand["seq"]):
+        base = str(node.get("snapPathBase") or "")
+        if "highlight" in base or "spotlight" in base:
+            return True
+    tile = cand["parent"].get("tile")
+    return isinstance(tile, dict) and "/highlight/" in str(tile.get("href", ""))
+
+
+def _pick_story(cands, last, count):
+    """Choose the current story's snaps among the sequences of a page.
+
+    ``last`` = id of the story's last snap, ``count`` = number of snaps (both
+    from publicProfile.activeStory).  Returns (items, how) or (None, reason).
+    """
+    ranked = []
+    for cand in cands:
+        if _is_highlight(cand):
+            continue
+        ids = [i["id"] for i in cand["items"]]
+        hit = next((n for n in range(len(ids) - 1, -1, -1) if _same_id(ids[n], last)), -1)
+        ranked.append(
+            {
+                "items": cand["items"],
+                "hit": hit,
+                "count_ok": bool(count) and len(ids) == count,
+                "at_end": hit == len(ids) - 1,
+            }
+        )
+    ranked.sort(key=lambda r: (r["hit"] >= 0, r["count_ok"], r["at_end"]), reverse=True)
+
+    if ranked and (ranked[0]["hit"] >= 0 or ranked[0]["count_ok"]):
+        best = ranked[0]
+        items, hit = best["items"], best["hit"]
+        how = "id match" if hit >= 0 else "count match"
+        if count and len(items) > count:  # the list is longer than the story: cut it down
+            if hit < 0:
+                return None, "sequence is longer than the story and the last snap id was not found in it"
+            items = items[hit - count + 1 : hit + 1] if hit + 1 >= count else items[hit : hit + count]
+            how += ", cut to {} snaps".format(count)
+        return items, how
+    if len(ranked) == 1 and len(ranked[0]["items"]) <= MAX_UNVERIFIED_SNAPS:
+        return ranked[0]["items"], "only sequence in the page (not verified)"
+    return None, "no sequence in the page matches the story summary"
+
+
+def _where(rows, needle, limit=6):
+    """Key paths (list indexes shown as []) where ``needle`` occurs inside a string."""
+    hits = []
+    if not needle:
+        return hits
+
+    def visit(node, path, depth):
+        if len(hits) >= limit or depth > 40:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                visit(value, path + [str(key)], depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value, path + ["[]"], depth + 1)
+        elif isinstance(node, str) and needle in node:
+            where = ".".join(path)
+            if where not in hits:
+                hits.append(where)
+
+    for row in rows.values():
+        visit(row, [], 0)
+    return hits
+
+
+def _story_diag(rows, meta, cands):
+    """One line that shows what a page with an unfound story contains."""
+    parts = [
+        "rows={}".format(len(rows)),
+        "summary: snapCount={} last_id_length={}".format(meta["count"], len(meta["last"])),
+    ]
+    for cand in cands[:6]:
+        ids = [i["id"] for i in cand["items"]]
+        hit = any(_same_id(i, meta["last"]) for i in ids)
+        parts.append(
+            "sequence(len={} has_last_id={} highlight={} parent_keys={})".format(
+                len(ids), hit, _is_highlight(cand), sorted(cand["parent"])[:8]
+            )
+        )
+    if not cands:
+        parts.append("no sequence.items lists in the page")
+    parts.append("last id occurs at: {}".format(_where(rows, meta["last"]) or "nowhere"))
+    return " | ".join(parts)
+
+
+def _flight_story(rows, username, meta=None):
+    """Current story of a new-format page.
+
+    Returns (state, items, posted_at, meta, note); state is
+      "items"   - snaps found (``items``)
+      "none"    - the profile has no active story
+      "unknown" - profile / story not recognised (``note`` says why)
+    ``meta`` (from an earlier page of the same user) skips the profile lookup.
+    """
+    if meta is None:
+        profile = _find_profile(rows, username)
+        if profile is None:
+            return "unknown", [], None, None, "no publicProfile in the page"
+        story = _deref(profile.get("activeStory"), rows)
+        if not isinstance(story, dict) or _unwrap(story.get("snapCount")) in (0, "0"):
+            return "none", [], None, None, ""
+        posted = _as_int(story.get("postedAtMs"))
+        posted = posted // 1000 if posted else None
+        if posted and abs(time.time() - posted) > 60 * 86400:  # not a plausible time
+            posted = None
+        meta = {
+            "last": _text(story.get("lastSnapId")),
+            "count": _as_int(story.get("snapCount")) or 0,
+            "posted": posted,
+        }
+
+    cands = _find_sequences(rows)
+    items, how = _pick_story(cands, meta["last"], meta["count"])
+    if items:
+        return "items", items, meta["posted"], meta, how
+    return "unknown", [], meta["posted"], meta, "{} | {}".format(how, _story_diag(rows, meta, cands))
 
 
 def _snaps_from_items(items, posted_at):
-    """Convert App Router story items to the dict layout of the old ``snapList``."""
-    posted_at = posted_at or int(time.time())  # no per-snap times in the new format
+    """Convert story items to the dict layout of the old ``snapList``."""
+    posted_at = posted_at or int(time.time())  # the new format has no per-snap times
     snaps = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        src = item.get("src")
-        if isinstance(src, dict):
-            src = src.get("url") or src.get("value")
-        if not isinstance(src, str) or not src.startswith("http"):
-            continue
-        snap_id = item.get("id")
-        if not isinstance(snap_id, str) or snap_id.startswith("$"):
-            snap_id = "snap{}".format(len(snaps) + 1)
-        kind = str(item.get("kind") or "").lower()
-        is_video = kind == "video" or (not kind and ".mp4" in src)
+    for number, item in enumerate(items, start=1):
         snaps.append(
             {
-                "snapId": {"value": snap_id},
-                "snapUrls": {"mediaUrl": src},
-                "snapMediaType": 1 if is_video else 0,
+                "snapId": {"value": item["id"] or "snap{}".format(number)},
+                "snapUrls": {"mediaUrl": item["src"]},
+                "snapMediaType": 1 if item["video"] else 0,
                 "timestampInSec": {"value": str(posted_at)},
-                "_ext": "mp4" if is_video else "jpg",
             }
         )
     return snaps
 
 
-def _flight_probe(rows):
-    """Short description of what a new-format page contains (for the log)."""
-    keys, profile_keys, story, first_items = set(), None, "absent", None
-    for row in rows.values():
-        for node in _flight_walk(row):
-            keys.update(k for k in node if isinstance(k, str) and _PROBE_KEY_RE.search(k))
-            if profile_keys is None and isinstance(node.get("publicProfile"), dict):
-                profile_keys = sorted(node["publicProfile"])[:20]
-            if story == "absent" and "activeStory" in node:
-                value = node["activeStory"]
-                story = "dict keys={}".format(sorted(value)[:15]) if isinstance(value, dict) else repr(value)[:40]
-            items = node.get("items")
-            if first_items is None and isinstance(items, list) and items and isinstance(items[0], dict):
-                first_items = "{} items, keys={}".format(len(items), sorted(items[0])[:12])
-    return "rows={} | publicProfile keys={} | activeStory={} | first items list={} | related keys={}".format(
-        len(rows), profile_keys, story, first_items, sorted(keys)[:40]
-    )
+def _headers(attempt):
+    """Request headers; retries look like a normal browser navigation."""
+    headers = {"User-Agent": USER_AGENTS[(attempt - 1) % len(USER_AGENTS)]}
+    if attempt > 1:
+        headers.update(
+            {
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Upgrade-Insecure-Requests": "1",
+            }
+        )
+    return headers
 
 
-def _describe_response(response):
-    """One line describing a page we could not use (never includes the username)."""
-    html = response.text or ""
-    title = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-    title = " ".join(title.group(1).split())[:80] if title else "-"
-    text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", html)
-    text = " ".join(re.sub(r"(?s)<[^>]+>", " ", text).split())[:150]
-    final = urlparse(response.url)
-    segment = final.path.strip("/").split("/")[0]
-    segment = "@..." if segment.startswith("@") else segment
-    return (
-        "HTTP {} | {:,} bytes | {} | redirects={} | final={}/{} | title={!r} | "
-        "__NEXT_DATA__ in page={} | __next_f in page={} | text={!r}"
-    ).format(
-        response.status_code,
-        len(html),
-        response.headers.get("content-type", "-").split(";")[0],
-        len(response.history),
-        final.netloc,
-        segment,
-        title,
-        "__NEXT_DATA__" in html,
-        "__next_f" in html,
-        text,
-    )
-
-
-def _retry_delay(attempt, response=None):
+def _wait(attempt, response=None):
     """Seconds to wait before the next try (honours Retry-After, capped at 60)."""
-    delay = FETCH_BACKOFF[min(attempt, len(FETCH_BACKOFF)) - 1]
+    delay = RETRY_WAIT[min(attempt, len(RETRY_WAIT)) - 1]
     retry_after = response.headers.get("Retry-After", "") if response is not None else ""
     if retry_after.isdigit():
         delay = max(delay, min(int(retry_after), 60))
     return delay + random.uniform(0, 2)
+
+
+def _fmt(timestamp, format_str):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime(format_str)
 
 
 class SnapchatDL:
@@ -305,41 +434,20 @@ class SnapchatDL:
         self.quiet = quiet
         self.dump_json = dump_json
         self.response_ok = requests.codes.get("ok")
-        self._last_fetch = None  # monotonic time of the last page request
-        self._consecutive_failures = 0  # usernames in a row without a usable page
-        self._probed = False  # new-format structure already logged?
+        self._note = ""  # what the last page looked like (for the log)
+        self._consecutive_failures = 0  # usernames in a row without a readable page
+        self.stats = {"stories": 0, "snaps": 0, "no_story": 0, "missing": 0, "unreadable": 0, "failed_files": 0}
+        atexit.register(self._summary)
 
-    def _get_page(self, username, attempt):
-        """GET one profile page (try 1 = exactly what the script always sent)."""
-        if self._last_fetch is not None:  # space requests out by --sleep-interval
-            wait = self._last_fetch + self.sleep_interval - time.monotonic()
-            if wait > 0:
-                time.sleep(wait + random.uniform(0, 1))
-
-        url = PAGE_URLS[(attempt - 1) % len(PAGE_URLS)].format(username)
-        headers = {"User-Agent": USER_AGENTS[(attempt - 1) % len(USER_AGENTS)]}
-        if attempt > 1:  # retries look like a normal browser navigation
-            headers.update(
-                {
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Upgrade-Insecure-Requests": "1",
-                }
-            )
-        try:
-            return requests.get(url, headers=headers, timeout=FETCH_TIMEOUT)
-        finally:
-            self._last_fetch = time.monotonic()
-
+    # ------------------------------------------------------------------ #
+    # Page handling
+    # ------------------------------------------------------------------ #
     @staticmethod
     def _parse_next_data(content):
         """Old page format: parse the __NEXT_DATA__ JSON."""
         try:
             page_props = content["props"]["pageProps"]
             if "userProfile" not in page_props:
-                logger.warning(
-                    "[snapchat-dl] page data has no userProfile (pageProps keys: {})".format(sorted(page_props))
-                )
                 raise UserNotFoundError
             user_profile = page_props["userProfile"]
             user_info = user_profile[user_profile["$case"]]
@@ -356,27 +464,52 @@ class SnapchatDL:
             )
             raise APIResponseError
 
-    def _parse_flight(self, html, username):
-        """New page format: same 4-tuple as _web_fetch_story, or None if unusable."""
+    def _read_page(self, username, html, meta=None):
+        """Decode one page -> (kind, result, note, meta).
+
+        kind: "ok" (result = the 4-tuple of _web_fetch_story), "missing" (no profile
+        in the page) or "unusable" (profile found but its story was not).
+        """
+        data = _extract_next_data(html)
+        if data is not None:  # old page format
+            try:
+                return "ok", self._parse_next_data(data), "old page format", None
+            except UserNotFoundError:
+                return "missing", None, "old page format without userProfile", None
+
         try:
             rows = _flight_rows(html)
             if not rows:
-                return None
-            state, items, posted_at = _flight_active_story(rows)
-            snaps = _snaps_from_items(items, posted_at) if state == "items" else []
-            if not self._probed:  # log the page structure once per run
-                self._probed = True
-                logger.info(
-                    "[snapchat-dl] page served in the NEW App Router format | result={} ({} snaps) | {}".format(
-                        state, len(snaps), _flight_probe(rows)
-                    )
-                )
+                return "unusable", None, "no page data (neither __NEXT_DATA__ nor __next_f)", None
+            state, items, posted_at, meta, note = _flight_story(rows, username, meta)
         except Exception as exc:  # best-effort parser: never let it crash the run
-            logger.warning("[snapchat-dl] could not decode the new page format: {}: {}".format(exc.__class__.__name__, exc))
+            return "unusable", None, "could not decode the page: {}: {}".format(exc.__class__.__name__, exc), meta
+
+        if state == "none":
+            return "ok", ([], {"username": username}, [], []), "new page format, no active story", None
+        if state == "items":
+            snaps = _snaps_from_items(items, posted_at)
+            return "ok", (snaps, {"username": username}, [], []), "new page format ({})".format(note), meta
+        if meta is None:
+            return "missing", None, note, None
+        return "unusable", None, note, meta
+
+    def _story_page(self, username, meta):
+        """Second chance: the page of the story's last snap (/@user/<lastSnapId>)."""
+        if not meta or not meta.get("last"):
             return None
-        if state == "unknown" or (state == "items" and not snaps):
+        url = "{}/@{}/{}".format(BASE_URL, username, quote(meta["last"], safe=""))
+        try:
+            response = requests.get(url, headers=_headers(2), timeout=PAGE_TIMEOUT)
+        except requests.RequestException:
             return None
-        return snaps, {"username": username}, [], []
+        if response.status_code != 200:
+            return None
+        kind, result, note, _ = self._read_page(username, response.text or "", meta)
+        if kind == "ok":
+            self._note = note + " via story page"
+            return result
+        return None
 
     def _web_fetch_story(self, username):
         """Download user stories from Web.
@@ -385,45 +518,86 @@ class SnapchatDL:
             username (str): Snapchat `username`
 
         Raises:
+            UserNotFoundError: no such profile / profile is not public
             APIResponseError: Snapchat returned nothing usable
-            UserNotFoundError: no such / no public profile
 
         Returns:
             (list, dict, list, list): stories, user_info, curated, spot highlights
         """
-        problem = "no response"
-        for attempt in range(1, FETCH_ATTEMPTS + 1):
+        meta, kind = None, "retry"
+        self._note = "no response"
+        for attempt in range(1, TRIES + 1):
+            url = BASE_URL + PAGE_PATHS[(attempt - 1) % len(PAGE_PATHS)].format(username)
             response = None
             try:
-                response = self._get_page(username, attempt)
+                response = requests.get(url, headers=_headers(attempt), timeout=PAGE_TIMEOUT)
             except requests.RequestException as exc:
-                problem = "request failed: {}".format(exc.__class__.__name__)
+                kind, self._note = "retry", "request failed: {}".format(exc.__class__.__name__)
             else:
-                html = response.text or ""
-                page_data = _extract_next_data(html)
-                if page_data is not None:  # old page format
-                    try:
-                        return self._parse_next_data(page_data)
-                    except UserNotFoundError:
-                        if response.status_code not in (403, 429) and response.status_code < 500:
-                            raise
-                        # a block / rate-limit / server error page, not a missing user: retry
-                        problem = _describe_response(response)
+                code = response.status_code
+                if code == 404:
+                    self._note = "HTTP 404"
+                    raise UserNotFoundError
+                if code in (403, 429) or code >= 500:
+                    kind, self._note = "retry", "HTTP {}".format(code)
                 else:
-                    if response.status_code == 404:
-                        raise UserNotFoundError
-                    result = self._parse_flight(html, username)  # new page format
-                    if result is not None:
+                    kind, result, self._note, found = self._read_page(username, response.text or "")
+                    meta = found or meta
+                    if kind == "ok":
                         return result
-                    problem = _describe_response(response)
+                    if kind == "unusable":  # profile found, story not: try the story's own page
+                        result = self._story_page(username, meta)
+                        if result is not None:
+                            return result
 
-            logger.warning(
-                "[snapchat-dl] try {}/{}: no usable page data - {}".format(attempt, FETCH_ATTEMPTS, problem)
-            )
-            if attempt < FETCH_ATTEMPTS:
-                time.sleep(_retry_delay(attempt, response))
+            if attempt >= (TRIES if kind == "retry" else UNUSABLE_TRIES):
+                break
+            time.sleep(_wait(attempt, response))
+
+        if kind == "missing":
+            raise UserNotFoundError
         raise APIResponseError
 
+    # ------------------------------------------------------------------ #
+    # Media download
+    # ------------------------------------------------------------------ #
+    def _download_media(self, url, dest):
+        """Download ``url`` to ``dest``; returns "ok" / "exists" or raises."""
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            return "exists"
+        part = dest + ".part"
+        error = None
+        for attempt in range(1, 4):
+            try:
+                with requests.get(url, headers=MEDIA_HEADERS, stream=True, timeout=MEDIA_TIMEOUT) as response:
+                    if response.status_code != 200:
+                        raise requests.HTTPError("HTTP {}".format(response.status_code))
+                    with open(part, "wb") as handle:
+                        for chunk in response.iter_content(chunk_size=1 << 20):
+                            handle.write(chunk)
+                if os.path.getsize(part) == 0:
+                    raise OSError("empty file")
+                os.replace(part, dest)
+                time.sleep(self.sleep_interval)  # rate limiting
+                return "ok"
+            except (requests.RequestException, OSError) as exc:
+                error = exc
+                time.sleep(2 * attempt)
+        if os.path.exists(part):
+            os.remove(part)
+        raise error
+
+    def _download_safe(self, job):
+        url, dest = job
+        try:
+            return self._download_media(url, dest), dest
+        except Exception as exc:  # report it, keep going
+            return "failed ({}: {})".format(exc.__class__.__name__, exc), dest
+
+    # ------------------------------------------------------------------ #
+    # Public API
+    # ------------------------------------------------------------------ #
     def download(self, username):
         """Download Snapchat Story for `username`.
 
@@ -431,19 +605,21 @@ class SnapchatDL:
             username (str): Snapchat `username`
 
         Returns:
-            [bool]: True if stories were found and queued for download
+            [bool]: True if stories were found and downloaded
         """
         try:
             stories, snap_user, *_ = self._web_fetch_story(username)
         except UserNotFoundError:
             self._consecutive_failures = 0  # Snapchat answered normally
-            logger.error("[snapchat-dl] {}: profile not found or not public".format(username))
+            self.stats["missing"] += 1
+            logger.warning("[snapchat-dl] {}: profile not found or not public ({})".format(username, self._note))
             return False
         except APIResponseError:
             self._consecutive_failures += 1
+            self.stats["unreadable"] += 1
             logger.error(
-                "[snapchat-dl] {} skipped: no usable data from Snapchat ({} in a row)".format(
-                    username, self._consecutive_failures
+                "[snapchat-dl] {} skipped: no usable data from Snapchat ({} in a row) - {}".format(
+                    username, self._consecutive_failures, self._note
                 )
             )
             if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
@@ -457,6 +633,7 @@ class SnapchatDL:
         self._consecutive_failures = 0
 
         if len(stories) == 0:
+            self.stats["no_story"] += 1
             if self.quiet is False:
                 logger.info("\033[91m{}\033[0m has no stories".format(username))
             return False
@@ -466,48 +643,70 @@ class SnapchatDL:
 
         logger.info("[+] {} has {} stories".format(username, len(stories)))
 
-        # Sort stories by timestamp to ensure chronological order
+        # chronological order (the new format gives all snaps the same time; the sort is stable)
         stories.sort(key=lambda x: int(x["timestampInSec"]["value"]))
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers)
-        try:
-            for index, media in enumerate(stories, start=1):
-                snap_id = media["snapId"]["value"]
-                media_url = media["snapUrls"]["mediaUrl"]
-                media_type = media["snapMediaType"]
-                timestamp = int(media["timestampInSec"]["value"])
-                date_str = strf_time(timestamp, "%Y-%m-%d")
+        jobs = []
+        for index, media in enumerate(stories, start=1):
+            snap_id = str(media["snapId"]["value"])
+            media_url = media["snapUrls"]["mediaUrl"]
+            media_type = media["snapMediaType"]
+            timestamp = int(media["timestampInSec"]["value"])
+            dir_name = os.path.join(self.directory_prefix, username, _fmt(timestamp, "%Y-%m-%d"))
 
-                dir_name = os.path.join(self.directory_prefix, username, date_str)
+            # Format: 001_YYYY-MM-DD_HH-MM-SS_snapid_username.ext
+            filename = "{:03d}_{}_{}_{}.{}".format(
+                index,
+                _fmt(timestamp, "%Y-%m-%d_%H-%M-%S"),
+                re.sub(r"[^A-Za-z0-9_-]", "_", snap_id[-8:]) or "snap",  # last 8 chars: keeps names short
+                username,
+                MEDIA_TYPE[media_type],
+            )
 
-                # Create directory if it doesn't exist
-                os.makedirs(dir_name, exist_ok=True)
+            if self.dump_json:
+                filename_json = os.path.join(dir_name, filename + ".json")
+                media_json = dict(media)
+                media_json["snapUser"] = snap_user
+                dump_response(media_json, filename_json)
 
-                # New filename format with sequence number
-                # Format: 001_YYYY-MM-DD_HH-MM-SS_snapid_username.ext
-                sequence_num = str(index).zfill(3)  # 001, 002, 003, etc.
+            jobs.append((media_url, os.path.join(dir_name, filename)))
 
-                filename = "{}_{}_{}_{}.{}".format(
-                    sequence_num,
-                    strf_time(timestamp, "%Y-%m-%d_%H-%M-%S"),
-                    snap_id[-8:],  # Use last 8 chars of snap_id to avoid long filenames
-                    username,
-                    media.get("_ext") or MEDIA_TYPE[media_type],
-                )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            results = list(executor.map(self._download_safe, jobs))
 
-                if self.dump_json:
-                    filename_json = os.path.join(dir_name, filename + ".json")
-                    media_json = dict(media)
-                    media_json["snapUser"] = snap_user
-                    dump_response(media_json, filename_json)
+        saved = sum(1 for status, _ in results if status in ("ok", "exists"))
+        failed = [(status, dest) for status, dest in results if status not in ("ok", "exists")]
+        for status, dest in failed:
+            logger.error("[snapchat-dl] {} {}".format(os.path.basename(dest), status))
 
-                media_output = os.path.join(dir_name, filename)
-                executor.submit(
-                    download_url, media_url, media_output, self.sleep_interval
-                )
+        self.stats["stories"] += 1
+        self.stats["snaps"] += saved
+        self.stats["failed_files"] += len(failed)
+        logger.info("[✔] {} stories downloaded ({} saved, {} failed)".format(username, saved, len(failed)))
+        return saved > 0
 
-        except KeyboardInterrupt:
-            executor.shutdown(wait=False)
-
-        logger.info("[✔] {} stories downloaded".format(username, len(stories)))
-        return True
+    def _summary(self):
+        """One line per run, also on the workflow run's Summary page."""
+        stats = self.stats
+        if sum(stats.values()) == 0:
+            return
+        line = (
+            "{} stories with {} snaps saved, {} without a story, {} profiles not found/not public, "
+            "{} unreadable pages, {} failed files".format(
+                stats["stories"],
+                stats["snaps"],
+                stats["no_story"],
+                stats["missing"],
+                stats["unreadable"],
+                stats["failed_files"],
+            )
+        )
+        group = os.path.basename(self.directory_prefix)
+        logger.info("[snapchat-dl] summary ({}): {}".format(group, line))
+        path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write("- **{}**: {}\n".format(group, line))
+            except OSError:
+                pass
