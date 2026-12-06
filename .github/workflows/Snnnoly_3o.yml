@@ -9,6 +9,7 @@ jobs:
     timeout-minutes: 340   # Just under GitHub's 6-hour hard limit
     env:
       PYTHONUNBUFFERED: "1"   # keeps the [snapchat-dl] log lines in order
+      SNAPCHAT_DL_WORKERS: "24"   # parallel file downloads, shared by ALL usernames (raise it to go faster)
 
     steps:
       # ── Setup ────────────────────────────────────────────────────────────────
@@ -26,6 +27,11 @@ jobs:
         run: echo "D=$(date -d 'yesterday' +'%d%m%y')" >> "$GITHUB_OUTPUT"
         # Uses yesterday's date — e.g. if today is 170726, D=160726
         # To hard-code: echo "D=160726" >> "$GITHUB_OUTPUT"
+
+      - name: Set download deadline
+        # After this moment the downloader starts no new files or usernames, so zipping and
+        # the GoFile upload still get their time before the 340-minute job limit.
+        run: echo "SNAPCHAT_DL_DEADLINE=$(( $(date +%s) + 180 * 60 ))" >> "$GITHUB_ENV"
 
       - name: Install snapchat-dl
         run: pip install snapchat-dl --quiet
@@ -89,7 +95,7 @@ jobs:
       - name: Zip downloaded folders
         run: |
           find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*" \
-            -exec zip -r "{}.zip" "{}" \;
+            -exec zip -rq "{}.zip" "{}" \;
           echo "=== ZIPs created ==="
           ls -lh *.zip 2>/dev/null || echo "No zip files found"
 
