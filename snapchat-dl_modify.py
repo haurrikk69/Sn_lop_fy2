@@ -1,6 +1,23 @@
-"""The Main Snapchat Downloader Class (patched, v3).
+"""The Main Snapchat Downloader Class (patched, v4).
 
 Drop-in replacement for ``snapchat_dl/snapchat_dl.py`` of snapchat-dl 2.0.1.
+
+v4 = v3 (page parsing unchanged) + fast downloads
+-------------------------------------------------
+v3 finished every user's downloads before it looked at the next user and used
+only 2 parallel download workers (plus a pause after every file), so a run took
+5+ hours instead of ~1.5.  The old patch started all users' downloads in the
+background at once.  Now:
+
+* One download pool is shared by ALL users (SNAPCHAT_DL_WORKERS, default 24).
+  Page fetching goes on while files download; when the run ends the process
+  waits for the pool and then prints the summary.
+* Time budget: when SNAPCHAT_DL_DEADLINE (unix time) is set, no new file or
+  username is started after that moment, so the workflow can still zip and
+  upload what it has instead of running into the job time limit.
+* Download errors that cannot go away (HTTP 403/404/410 ...) are not retried,
+  and a single file may take at most FILE_MAX_SECONDS.
+* --dump-json works again (the folder is created before the .json is written).
 
 What was wrong with the previous patched version
 ------------------------------------------------
@@ -23,7 +40,7 @@ What this version does
 * "Profile not found" is a warning, not an error.  One bad username never
   stops the run; only MAX_CONSECUTIVE_FAILURES unreadable pages in a row do.
 * Downloads are checked: failed files are logged and counted (the old code
-  swallowed download errors), and each user finishes before the next starts.
+  swallowed download errors).
 * One summary line per run (also shown on the workflow run's Summary page).
 * If a story still cannot be found, ONE log line says what the page contains
   and where the story's last snap id shows up, so it can be fixed quickly.
@@ -35,6 +52,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from datetime import datetime
 from datetime import timezone
@@ -49,6 +67,15 @@ from snapchat_dl.utils import MEDIA_TYPE
 from snapchat_dl.utils import NoStoriesFound  # noqa: F401  (kept for compatibility)
 from snapchat_dl.utils import UserNotFoundError
 
+
+def _env_number(name, default, cast=int):
+    """A number from an environment variable (the default if unset or invalid)."""
+    try:
+        return cast(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #
@@ -61,6 +88,11 @@ UNUSABLE_TRIES = 2  # requests per username when the page loads but has no usabl
 RETRY_WAIT = (4, 12)  # seconds to wait before try 2 and try 3
 MAX_CONSECUTIVE_FAILURES = 10  # usernames in a row with an unreadable page -> stop the run
 MAX_UNVERIFIED_SNAPS = 300  # a story list that cannot be verified is not trusted above this size
+PAGE_GAP = (1.0, 2.0)  # seconds between two profile-page requests
+DOWNLOAD_WORKERS = max(1, _env_number("SNAPCHAT_DL_WORKERS", 24))  # parallel file downloads, shared by all usernames
+MEDIA_RETRIES = 3  # tries per file (only for errors that can go away)
+MEDIA_RETRY_WAIT = 2  # seconds x try number between two tries of a file
+FILE_MAX_SECONDS = 600  # give up on a single file after this long
 
 USER_AGENTS = (
     # try 1: the User-Agent snapchat-dl has always used
@@ -415,6 +447,15 @@ def _fmt(timestamp, format_str):
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime(format_str)
 
 
+class _Batch:
+    """Progress of one username's downloads (updated by the worker threads)."""
+
+    def __init__(self, username, total):
+        self.username = username
+        self.total = total
+        self.done = self.saved = self.failed = self.skipped = 0
+
+
 class SnapchatDL:
     """Interact with Snapchat API to download story."""
 
@@ -436,8 +477,25 @@ class SnapchatDL:
         self.response_ok = requests.codes.get("ok")
         self._note = ""  # what the last page looked like (for the log)
         self._consecutive_failures = 0  # usernames in a row without a readable page
-        self.stats = {"stories": 0, "snaps": 0, "no_story": 0, "missing": 0, "unreadable": 0, "failed_files": 0}
-        atexit.register(self._summary)
+        self._last_page = None  # monotonic time of the last page request
+        self._deadline = _env_number("SNAPCHAT_DL_DEADLINE", 0.0, float)  # unix time, 0 = no time budget
+        self._budget_logged = False
+        self._lock = threading.Lock()  # guards the statistics the download threads update
+        self.stats = {
+            "stories": 0,
+            "snaps": 0,
+            "no_story": 0,
+            "missing": 0,
+            "unreadable": 0,
+            "failed_files": 0,
+            "skipped_files": 0,
+            "skipped_users": 0,
+        }
+        # ONE pool for all usernames: downloads overlap with fetching the next profile pages
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(int(max_workers or 1), DOWNLOAD_WORKERS), thread_name_prefix="snap-dl"
+        )
+        atexit.register(self._summary)  # runs after the pool has finished (the interpreter joins its threads first)
 
     # ------------------------------------------------------------------ #
     # Page handling
@@ -494,13 +552,24 @@ class SnapchatDL:
             return "missing", None, note, None
         return "unusable", None, note, meta
 
+    def _get_page(self, url, attempt):
+        """GET one profile page, PAGE_GAP seconds after the previous page request."""
+        if self._last_page is not None:
+            wait = self._last_page + random.uniform(*PAGE_GAP) - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        try:
+            return requests.get(url, headers=_headers(attempt), timeout=PAGE_TIMEOUT)
+        finally:
+            self._last_page = time.monotonic()
+
     def _story_page(self, username, meta):
         """Second chance: the page of the story's last snap (/@user/<lastSnapId>)."""
         if not meta or not meta.get("last"):
             return None
         url = "{}/@{}/{}".format(BASE_URL, username, quote(meta["last"], safe=""))
         try:
-            response = requests.get(url, headers=_headers(2), timeout=PAGE_TIMEOUT)
+            response = self._get_page(url, 2)
         except requests.RequestException:
             return None
         if response.status_code != 200:
@@ -530,7 +599,7 @@ class SnapchatDL:
             url = BASE_URL + PAGE_PATHS[(attempt - 1) % len(PAGE_PATHS)].format(username)
             response = None
             try:
-                response = requests.get(url, headers=_headers(attempt), timeout=PAGE_TIMEOUT)
+                response = self._get_page(url, attempt)
             except requests.RequestException as exc:
                 kind, self._note = "retry", "request failed: {}".format(exc.__class__.__name__)
             else:
@@ -559,8 +628,12 @@ class SnapchatDL:
         raise APIResponseError
 
     # ------------------------------------------------------------------ #
-    # Media download
+    # Media download (runs in the shared pool)
     # ------------------------------------------------------------------ #
+    def _out_of_time(self):
+        """True once the time budget (SNAPCHAT_DL_DEADLINE) is used up."""
+        return bool(self._deadline) and time.time() > self._deadline
+
     def _download_media(self, url, dest):
         """Download ``url`` to ``dest``; returns "ok" / "exists" or raises."""
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -568,14 +641,25 @@ class SnapchatDL:
             return "exists"
         part = dest + ".part"
         error = None
-        for attempt in range(1, 4):
+        for attempt in range(1, MEDIA_RETRIES + 1):
+            wait = MEDIA_RETRY_WAIT * attempt
             try:
+                started = time.monotonic()
                 with requests.get(url, headers=MEDIA_HEADERS, stream=True, timeout=MEDIA_TIMEOUT) as response:
-                    if response.status_code != 200:
-                        raise requests.HTTPError("HTTP {}".format(response.status_code))
+                    code = response.status_code
+                    if code != 200:
+                        error = requests.HTTPError("HTTP {}".format(code))
+                        if 400 <= code < 500 and code not in (408, 429):
+                            break  # expired / forbidden / gone: trying again cannot help
+                        retry_after = response.headers.get("Retry-After", "")
+                        if retry_after.isdigit():
+                            wait = max(wait, min(int(retry_after), 60))
+                        raise error
                     with open(part, "wb") as handle:
                         for chunk in response.iter_content(chunk_size=1 << 20):
                             handle.write(chunk)
+                            if time.monotonic() - started > FILE_MAX_SECONDS:
+                                raise requests.Timeout("file took longer than {} s".format(FILE_MAX_SECONDS))
                 if os.path.getsize(part) == 0:
                     raise OSError("empty file")
                 os.replace(part, dest)
@@ -583,17 +667,43 @@ class SnapchatDL:
                 return "ok"
             except (requests.RequestException, OSError) as exc:
                 error = exc
-                time.sleep(2 * attempt)
+                if attempt >= MEDIA_RETRIES or self._out_of_time():
+                    break
+                time.sleep(wait)
         if os.path.exists(part):
             os.remove(part)
         raise error
 
-    def _download_safe(self, job):
-        url, dest = job
+    def _download_safe(self, url, dest):
+        """-> "ok" / "exists" / "skipped" (no time left) / "failed (...)"; never raises."""
+        if self._out_of_time():
+            return "skipped"
         try:
-            return self._download_media(url, dest), dest
+            return self._download_media(url, dest)
         except Exception as exc:  # report it, keep going
-            return "failed ({}: {})".format(exc.__class__.__name__, exc), dest
+            return "failed ({}: {})".format(exc.__class__.__name__, exc)
+
+    def _run_job(self, batch, url, dest):
+        """Worker-thread entry point: download one file, then do the book-keeping."""
+        status = self._download_safe(url, dest)
+        with self._lock:
+            batch.done += 1
+            if status in ("ok", "exists"):
+                batch.saved += 1
+            elif status == "skipped":
+                batch.skipped += 1
+            else:
+                batch.failed += 1
+                logger.error("[snapchat-dl] {} {}".format(os.path.basename(dest), status))
+            if batch.done < batch.total:
+                return
+            self.stats["snaps"] += batch.saved  # last file of this username
+            self.stats["failed_files"] += batch.failed
+            self.stats["skipped_files"] += batch.skipped
+        late = ", {} skipped (time budget)".format(batch.skipped) if batch.skipped else ""
+        logger.info(
+            "[✔] {} stories downloaded ({} saved, {} failed{})".format(batch.username, batch.saved, batch.failed, late)
+        )
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -601,12 +711,22 @@ class SnapchatDL:
     def download(self, username):
         """Download Snapchat Story for `username`.
 
+        The files are downloaded by the shared pool, so this returns as soon as
+        they are queued; the process waits for the pool when it exits.
+
         Args:
             username (str): Snapchat `username`
 
         Returns:
-            [bool]: True if stories were found and downloaded
+            [bool]: True if a story was found and queued
         """
+        if self._out_of_time():
+            self.stats["skipped_users"] += 1
+            if not self._budget_logged:
+                self._budget_logged = True
+                logger.warning("[snapchat-dl] time budget used up - skipping the remaining usernames of this run")
+            return False
+
         try:
             stories, snap_user, *_ = self._web_fetch_story(username)
         except UserNotFoundError:
@@ -653,6 +773,7 @@ class SnapchatDL:
             media_type = media["snapMediaType"]
             timestamp = int(media["timestampInSec"]["value"])
             dir_name = os.path.join(self.directory_prefix, username, _fmt(timestamp, "%Y-%m-%d"))
+            os.makedirs(dir_name, exist_ok=True)
 
             # Format: 001_YYYY-MM-DD_HH-MM-SS_snapid_username.ext
             filename = "{:03d}_{}_{}_{}.{}".format(
@@ -671,19 +792,12 @@ class SnapchatDL:
 
             jobs.append((media_url, os.path.join(dir_name, filename)))
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            results = list(executor.map(self._download_safe, jobs))
-
-        saved = sum(1 for status, _ in results if status in ("ok", "exists"))
-        failed = [(status, dest) for status, dest in results if status not in ("ok", "exists")]
-        for status, dest in failed:
-            logger.error("[snapchat-dl] {} {}".format(os.path.basename(dest), status))
-
-        self.stats["stories"] += 1
-        self.stats["snaps"] += saved
-        self.stats["failed_files"] += len(failed)
-        logger.info("[✔] {} stories downloaded ({} saved, {} failed)".format(username, saved, len(failed)))
-        return saved > 0
+        batch = _Batch(username, len(jobs))
+        with self._lock:
+            self.stats["stories"] += 1
+        for url, dest in jobs:
+            self._pool.submit(self._run_job, batch, url, dest)
+        return True
 
     def _summary(self):
         """One line per run, also on the workflow run's Summary page."""
@@ -701,6 +815,10 @@ class SnapchatDL:
                 stats["failed_files"],
             )
         )
+        if stats["skipped_files"] or stats["skipped_users"]:
+            line += ", {} files and {} usernames skipped (time budget)".format(
+                stats["skipped_files"], stats["skipped_users"]
+            )
         group = os.path.basename(self.directory_prefix)
         logger.info("[snapchat-dl] summary ({}): {}".format(group, line))
         path = os.environ.get("GITHUB_STEP_SUMMARY")
