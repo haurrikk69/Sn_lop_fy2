@@ -1,9 +1,9 @@
-"""The Main Snapchat Downloader Class (patched, v4).
+"""The Main Snapchat Downloader Class (patched, v5).
 
 Drop-in replacement for ``snapchat_dl/snapchat_dl.py`` of snapchat-dl 2.0.1.
 
-v4 = v3 (page parsing unchanged) + fast downloads
--------------------------------------------------
+v4 = v3 + fast downloads
+------------------------
 v3 finished every user's downloads before it looked at the next user and used
 only 2 parallel download workers (plus a pause after every file), so a run took
 5+ hours instead of ~1.5.  The old patch started all users' downloads in the
@@ -18,6 +18,18 @@ background at once.  Now:
 * Download errors that cannot go away (HTTP 403/404/410 ...) are not retried,
   and a single file may take at most FILE_MAX_SECONDS.
 * --dump-json works again (the folder is created before the .json is written).
+
+v5 = v4 + one folder per day again
+----------------------------------
+The old pages gave every snap its own time, so a story that spans 2-3 days was
+filed as <user>/<date>/ folders, one per day.  The new pages give only ONE time
+for the whole story.  v5 looks for a time per snap:
+
+  1. inside the snap id (Snapchat ids carry the creation time), else
+  2. in the media file's Last-Modified header (only if it fits the story), else
+  3. the story's own time (everything lands in one folder, as in v3/v4).
+
+The log line of every user shows the days found and where the times came from.
 
 What was wrong with the previous patched version
 ------------------------------------------------
@@ -47,15 +59,19 @@ What this version does
 """
 
 import atexit
+import base64
 import concurrent.futures
+import glob
 import json
 import os
 import random
 import re
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import requests
@@ -404,17 +420,53 @@ def _flight_story(rows, username, meta=None):
     return "unknown", [], meta["posted"], meta, "{} | {}".format(how, _story_diag(rows, meta, cands))
 
 
+def _id_time(snap_id, ref=None):
+    """Unix seconds hidden in a Snapchat snap id, or None.
+
+    Snapchat ids are URL-safe base64 and (normally) carry two 6-byte big-endian
+    millisecond timestamps.  Instead of relying on exact offsets every 6-byte window
+    of the decoded id is tried; only a value in the plausible range counts (around
+    ``ref``, the story's own time, when known - otherwise the last 60 days).  Random
+    bytes land in such a range very rarely (about 1 in 50,000 windows at worst).
+    """
+    if not isinstance(snap_id, str) or len(snap_id) < 12:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(snap_id + "=" * (-len(snap_id) % 4))
+    except ValueError:
+        return None
+    now = time.time()
+    if ref:
+        low, high = ref - 10 * 86400, min(ref + 4 * 86400, now + 86400)
+    else:
+        low, high = now - 60 * 86400, now + 86400
+    hits = [
+        value
+        for value in (int.from_bytes(raw[i : i + 6], "big") for i in range(len(raw) - 5))
+        if low * 1000 <= value <= high * 1000
+    ]
+    return int(min(hits) / 1000) if hits else None
+
+
 def _snaps_from_items(items, posted_at):
-    """Convert story items to the dict layout of the old ``snapList``."""
-    posted_at = posted_at or int(time.time())  # the new format has no per-snap times
+    """Convert story items to the dict layout of the old ``snapList``.
+
+    The new format has no per-snap times.  A snap gets the time hidden in its id
+    when there is one; otherwise the story's time (``_tsrc`` = "story"), which the
+    downloader may still refine from the file's Last-Modified header.
+    """
+    story_time = posted_at or int(time.time())
     snaps = []
     for number, item in enumerate(items, start=1):
+        stamp = _id_time(item["id"], posted_at)
         snaps.append(
             {
                 "snapId": {"value": item["id"] or "snap{}".format(number)},
                 "snapUrls": {"mediaUrl": item["src"]},
                 "snapMediaType": 1 if item["video"] else 0,
-                "timestampInSec": {"value": str(posted_at)},
+                "timestampInSec": {"value": str(stamp or story_time)},
+                "_tsrc": "id" if stamp else "story",
+                "_posted": posted_at,
             }
         )
     return snaps
@@ -454,6 +506,8 @@ class _Batch:
         self.username = username
         self.total = total
         self.done = self.saved = self.failed = self.skipped = 0
+        self.days = Counter()  # folder date -> files
+        self.sources = Counter()  # where the dates came from -> files
 
 
 class SnapchatDL:
@@ -481,6 +535,8 @@ class SnapchatDL:
         self._deadline = _env_number("SNAPCHAT_DL_DEADLINE", 0.0, float)  # unix time, 0 = no time budget
         self._budget_logged = False
         self._lock = threading.Lock()  # guards the statistics the download threads update
+        self.sources = Counter()  # where the snap dates came from (all usernames)
+        self._probe_logged = False  # already logged an example of a snap whose time could not be found?
         self.stats = {
             "stories": 0,
             "snaps": 0,
@@ -634,18 +690,62 @@ class SnapchatDL:
         """True once the time budget (SNAPCHAT_DL_DEADLINE) is used up."""
         return bool(self._deadline) and time.time() > self._deadline
 
-    def _download_media(self, url, dest):
-        """Download ``url`` to ``dest``; returns "ok" / "exists" or raises."""
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-            return "exists"
-        part = dest + ".part"
+    @staticmethod
+    def _dest(job, stamp):
+        """<user>/<YYYY-MM-DD>/<NNN>_<YYYY-MM-DD_HH-MM-SS>_<id>_<user>.<ext> for a snap taken at ``stamp``."""
+        return os.path.join(
+            job["base"],
+            _fmt(stamp, "%Y-%m-%d"),
+            "{:03d}_{}_{}_{}.{}".format(
+                job["index"], _fmt(stamp, "%Y-%m-%d_%H-%M-%S"), job["tag"], job["username"], job["ext"]
+            ),
+        )
+
+    @staticmethod
+    def _existing(job):
+        """A non-empty copy of this snap in any day folder (from an earlier run), or None."""
+        name = glob.escape("{:03d}_".format(job["index"])) + "*" + glob.escape(
+            "_{}_{}.{}".format(job["tag"], job["username"], job["ext"])
+        )
+        for path in glob.glob(os.path.join(glob.escape(job["base"]), "*", name)):
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        return None
+
+    @staticmethod
+    def _header_time(response, job):
+        """Upload time from the file's Last-Modified header, if it is plausible for this story."""
+        try:
+            stamp = parsedate_to_datetime(response.headers.get("Last-Modified", "")).timestamp()
+        except (TypeError, ValueError, IndexError):
+            return None
+        ref = job["posted"] or time.time()
+        return int(stamp) if ref - 14 * 86400 <= stamp <= ref + 3600 else None
+
+    def _log_missing_time(self, response, job):
+        """Once per run: show a snap whose time could not be found, so the cause is visible in the log."""
+        with self._lock:
+            if self._probe_logged:
+                return
+            self._probe_logged = True
+        logger.info(
+            "[snapchat-dl] no per-snap time found - sample snap id: {!r} | Last-Modified header: {!r} | story time: {}".format(
+                job["id"], response.headers.get("Last-Modified"), job["posted"]
+            )
+        )
+
+    def _download_media(self, job):
+        """Download one snap into its day folder -> ("ok" / "exists", path, where its date came from)."""
+        found = self._existing(job)
+        if found:
+            return "exists", found, job["tsrc"]
+        part = None
         error = None
         for attempt in range(1, MEDIA_RETRIES + 1):
             wait = MEDIA_RETRY_WAIT * attempt
             try:
                 started = time.monotonic()
-                with requests.get(url, headers=MEDIA_HEADERS, stream=True, timeout=MEDIA_TIMEOUT) as response:
+                with requests.get(job["url"], headers=MEDIA_HEADERS, stream=True, timeout=MEDIA_TIMEOUT) as response:
                     code = response.status_code
                     if code != 200:
                         error = requests.HTTPError("HTTP {}".format(code))
@@ -655,6 +755,15 @@ class SnapchatDL:
                         if retry_after.isdigit():
                             wait = max(wait, min(int(retry_after), 60))
                         raise error
+                    final, source = self._dest(job, job["ts"]), job["tsrc"]
+                    if source == "story":  # no time of its own: try the file's upload time
+                        stamp = self._header_time(response, job)
+                        if stamp:
+                            final, source = self._dest(job, stamp), "header"
+                        else:
+                            self._log_missing_time(response, job)
+                    os.makedirs(os.path.dirname(final), exist_ok=True)
+                    part = final + ".part"
                     with open(part, "wb") as handle:
                         for chunk in response.iter_content(chunk_size=1 << 20):
                             handle.write(chunk)
@@ -662,47 +771,54 @@ class SnapchatDL:
                                 raise requests.Timeout("file took longer than {} s".format(FILE_MAX_SECONDS))
                 if os.path.getsize(part) == 0:
                     raise OSError("empty file")
-                os.replace(part, dest)
+                os.replace(part, final)
                 time.sleep(self.sleep_interval)  # rate limiting
-                return "ok"
+                return "ok", final, source
             except (requests.RequestException, OSError) as exc:
                 error = exc
                 if attempt >= MEDIA_RETRIES or self._out_of_time():
                     break
                 time.sleep(wait)
-        if os.path.exists(part):
+        if part and os.path.exists(part):
             os.remove(part)
         raise error
 
-    def _download_safe(self, url, dest):
-        """-> "ok" / "exists" / "skipped" (no time left) / "failed (...)"; never raises."""
+    def _download_safe(self, job):
+        """-> (status, path, date source); status is "ok" / "exists" / "skipped" (no time left) / "failed (...)"."""
         if self._out_of_time():
-            return "skipped"
+            return "skipped", self._dest(job, job["ts"]), job["tsrc"]
         try:
-            return self._download_media(url, dest)
+            return self._download_media(job)
         except Exception as exc:  # report it, keep going
-            return "failed ({}: {})".format(exc.__class__.__name__, exc)
+            return "failed ({}: {})".format(exc.__class__.__name__, exc), self._dest(job, job["ts"]), job["tsrc"]
 
-    def _run_job(self, batch, url, dest):
+    def _run_job(self, batch, job):
         """Worker-thread entry point: download one file, then do the book-keeping."""
-        status = self._download_safe(url, dest)
+        status, path, source = self._download_safe(job)
         with self._lock:
             batch.done += 1
             if status in ("ok", "exists"):
                 batch.saved += 1
+                batch.days[os.path.basename(os.path.dirname(path))] += 1
+                batch.sources[source] += 1
             elif status == "skipped":
                 batch.skipped += 1
             else:
                 batch.failed += 1
-                logger.error("[snapchat-dl] {} {}".format(os.path.basename(dest), status))
+                logger.error("[snapchat-dl] {} {}".format(os.path.basename(path), status))
             if batch.done < batch.total:
                 return
             self.stats["snaps"] += batch.saved  # last file of this username
             self.stats["failed_files"] += batch.failed
             self.stats["skipped_files"] += batch.skipped
+            self.sources.update(batch.sources)
         late = ", {} skipped (time budget)".format(batch.skipped) if batch.skipped else ""
+        days = ", ".join("{}x{}".format(day, count) for day, count in sorted(batch.days.items())) or "-"
+        origin = ", ".join("{} {}".format(name, count) for name, count in sorted(batch.sources.items())) or "-"
         logger.info(
-            "[✔] {} stories downloaded ({} saved, {} failed{})".format(batch.username, batch.saved, batch.failed, late)
+            "[✔] {} stories downloaded ({} saved, {} failed{}) | days: {} | times from: {}".format(
+                batch.username, batch.saved, batch.failed, late, days, origin
+            )
         )
 
     # ------------------------------------------------------------------ #
@@ -763,40 +879,39 @@ class SnapchatDL:
 
         logger.info("[+] {} has {} stories".format(username, len(stories)))
 
-        # chronological order (the new format gives all snaps the same time; the sort is stable)
+        # chronological order (stable: snaps without a time of their own keep the page order)
         stories.sort(key=lambda x: int(x["timestampInSec"]["value"]))
 
         jobs = []
         for index, media in enumerate(stories, start=1):
             snap_id = str(media["snapId"]["value"])
-            media_url = media["snapUrls"]["mediaUrl"]
-            media_type = media["snapMediaType"]
-            timestamp = int(media["timestampInSec"]["value"])
-            dir_name = os.path.join(self.directory_prefix, username, _fmt(timestamp, "%Y-%m-%d"))
-            os.makedirs(dir_name, exist_ok=True)
-
-            # Format: 001_YYYY-MM-DD_HH-MM-SS_snapid_username.ext
-            filename = "{:03d}_{}_{}_{}.{}".format(
-                index,
-                _fmt(timestamp, "%Y-%m-%d_%H-%M-%S"),
-                re.sub(r"[^A-Za-z0-9_-]", "_", snap_id[-8:]) or "snap",  # last 8 chars: keeps names short
-                username,
-                MEDIA_TYPE[media_type],
-            )
+            job = {
+                "id": snap_id,
+                "url": media["snapUrls"]["mediaUrl"],
+                "base": os.path.join(self.directory_prefix, username),
+                "index": index,
+                "tag": re.sub(r"[^A-Za-z0-9_-]", "_", snap_id[-8:]) or "snap",  # last 8 chars: keeps names short
+                "username": username,
+                "ext": MEDIA_TYPE[media["snapMediaType"]],
+                "ts": int(media["timestampInSec"]["value"]),
+                "tsrc": media.get("_tsrc", "page"),  # where the time came from: page / id / story
+                "posted": media.get("_posted"),  # the story's own time, if the page gave one
+            }
 
             if self.dump_json:
-                filename_json = os.path.join(dir_name, filename + ".json")
+                filename_json = self._dest(job, job["ts"]) + ".json"
+                os.makedirs(os.path.dirname(filename_json), exist_ok=True)
                 media_json = dict(media)
                 media_json["snapUser"] = snap_user
                 dump_response(media_json, filename_json)
 
-            jobs.append((media_url, os.path.join(dir_name, filename)))
+            jobs.append(job)
 
         batch = _Batch(username, len(jobs))
         with self._lock:
             self.stats["stories"] += 1
-        for url, dest in jobs:
-            self._pool.submit(self._run_job, batch, url, dest)
+        for job in jobs:
+            self._pool.submit(self._run_job, batch, job)
         return True
 
     def _summary(self):
@@ -818,6 +933,10 @@ class SnapchatDL:
         if stats["skipped_files"] or stats["skipped_users"]:
             line += ", {} files and {} usernames skipped (time budget)".format(
                 stats["skipped_files"], stats["skipped_users"]
+            )
+        if self.sources:
+            line += ", snap dates from: {}".format(
+                ", ".join("{} {}".format(name, count) for name, count in sorted(self.sources.items()))
             )
         group = os.path.basename(self.directory_prefix)
         logger.info("[snapchat-dl] summary ({}): {}".format(group, line))
