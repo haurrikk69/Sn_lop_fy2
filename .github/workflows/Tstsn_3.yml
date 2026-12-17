@@ -1,0 +1,252 @@
+name: Sn Downloader3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  snap-dl:
+    runs-on: ubuntu-24.04     # pinned: the WARP package below is built for 24.04 (noble)
+    timeout-minutes: 340      # Just under GitHub's 6-hour hard limit
+
+    steps:
+      # ── Setup ────────────────────────────────────────────────────────────────
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Hide usernames in the logs
+        env:
+          ALL_USERS: >-
+            ${{ secrets.USERNAMES_MERO_FAMILY }}
+            ${{ secrets.USERNAMES_FAV_GIRLS }}
+            ${{ secrets.USERNAMES_GIRLS }}
+            ${{ secrets.USERNAMES_ARAB_FEMBOY }}
+            ${{ secrets.USERNAMES_SKINNYSMALLS }}
+        run: |
+          for u in $ALL_USERS; do echo "::add-mask::$u"; done
+
+      - name: Set date prefix
+        id: vars
+        run: echo "D=$(date -d 'yesterday' +'%d%m%y')" >> "$GITHUB_OUTPUT"
+        # Uses yesterday's date — e.g. if today is 170726, D=160726
+        # To hard-code: echo "D=160726" >> "$GITHUB_OUTPUT"
+
+      - name: Install snapchat-dl
+        run: pip install snapchat-dl curl_cffi --quiet
+
+      - name: Patch snapchat_dl module with modified version
+        run: |
+          SITE=$(python -c "import site; print(site.getsitepackages()[0])")
+          TARGET="$SITE/snapchat_dl/snapchat_dl.py"
+          cp snapchat-dl_modify.py "$TARGET"
+          cat >> "$TARGET" <<'PY'
+
+
+          # --- added by the workflow: request pages with a real browser fingerprint ---
+          from curl_cffi import requests as _cffi
+
+
+          def _get_page_browser(self, url, attempt):
+              if self._last_page is not None:
+                  wait = self._last_page + random.uniform(*PAGE_GAP) - time.monotonic()
+                  if wait > 0:
+                      time.sleep(wait)
+              try:
+                  return _cffi.get(
+                      url,
+                      impersonate=("chrome", "safari")[(attempt - 1) % 2],
+                      proxy=os.environ.get("SNAPCHAT_PROXY") or None,
+                      headers={"Accept-Language": "en-US,en;q=0.9"},
+                      timeout=30,
+                  )
+              except Exception as exc:
+                  raise requests.ConnectionError(str(exc))
+              finally:
+                  self._last_page = time.monotonic()
+
+
+          SnapchatDL._get_page = _get_page_browser
+          PY
+          python -c "import snapchat_dl.snapchat_dl as m; assert m.SnapchatDL._get_page is m._get_page_browser"
+          echo "Patched: $TARGET"
+
+      - name: Check Snapchat access (use WARP only if blocked)
+        run: |
+          check() {
+          python - <<'PY'
+          import os, sys
+          from curl_cffi import requests
+          r = requests.get("https://www.snapchat.com/@teamsnapchat", impersonate="chrome",
+                           proxy=os.environ.get("SNAPCHAT_PROXY") or None, timeout=30)
+          ok = r.status_code == 200 and ("__next_f" in r.text or "__NEXT_DATA__" in r.text)
+          print("HTTP", r.status_code, "- page OK" if ok else "- blocked or unusable")
+          sys.exit(0 if ok else 1)
+          PY
+          }
+
+          if check; then
+            echo "Direct access works, WARP not needed."
+            exit 0
+          fi
+
+          echo "Direct access failed, starting Cloudflare WARP (proxy mode)..."
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          sleep 5
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos connect
+          sleep 10
+
+          export SNAPCHAT_PROXY="socks5h://127.0.0.1:40000"
+          check
+          echo "SNAPCHAT_PROXY=$SNAPCHAT_PROXY" >> "$GITHUB_ENV"
+
+      - name: Disk space before downloads
+        run: df -h .
+
+      # ── Downloads ─────────────────────────────────────────────────────────────
+
+      - name: Download – Mero Family
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_MERO_FAMILY }} \
+            -P "${{ steps.vars.outputs.D }} Mero Family"
+
+      - name: Download – Fav Girls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 4 \
+            ${{ secrets.USERNAMES_FAV_GIRLS }} \
+            -P "${{ steps.vars.outputs.D }} Fav Girls"
+
+      - name: Download – Girls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_GIRLS }} \
+            -P "${{ steps.vars.outputs.D }} Girls"
+
+      - name: Download – ARAB Femboy
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_ARAB_FEMBOY }} \
+            -P "${{ steps.vars.outputs.D }} ARAB Femboy"
+
+      - name: Download – skinnysmalls
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_SKINNYSMALLS }} \
+            -P "${{ steps.vars.outputs.D }} skinnysmalls"
+
+      # ── Post-processing ───────────────────────────────────────────────────────
+
+      - name: Disk space after downloads
+        run: df -h .
+
+      - name: List downloaded folders
+        run: |
+          echo "=== Folders found ==="
+          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*"
+
+      - name: Zip downloaded folders
+        run: |
+          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*" \
+            -exec zip -rq "{}.zip" "{}" \;
+          echo "=== ZIPs created ==="
+          ls -lh *.zip 2>/dev/null || { echo "::error::Nothing was downloaded, no zip files"; exit 1; }
+
+      # ── GoFile Upload ─────────────────────────────────────────────────────────
+
+      - name: Upload to GoFile – all groups except Fav Girls
+        run: |
+          shopt -s nullglob
+          upload_with_retry() {
+            local file="$1"
+            local max=5
+            local delay=30
+            for attempt in $(seq 1 $max); do
+              echo "  Attempt $attempt/$max..."
+              RESULT=$(curl -s --max-time 300 -X POST \
+                "https://upload.gofile.io/uploadFile" \
+                -F "token=${{ secrets.GOFILE_TOKEN }}" \
+                -F "file=@${file}")
+              STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
+              if [[ "$STATUS" == "ok" ]]; then
+                echo "  ✔ Done: $file"
+                return 0
+              fi
+              echo "  ✘ Failed (status=$STATUS)"
+              if [[ $attempt -lt $max ]]; then
+                echo "  Retrying in ${delay}s..."
+                sleep $delay
+                delay=$((delay * 2))
+              fi
+            done
+            echo "  ✘ All $max attempts failed: $file"
+            return 1
+          }
+
+          FAILED=0
+          for f in *.zip; do
+            [[ "$f" == *"Fav Girls"* ]] && continue
+            echo "──────────────────────────────────────"
+            echo "Uploading: $f"
+            upload_with_retry "$f" || FAILED=$((FAILED+1))
+          done
+          echo "══════════════════════════════════════"
+          echo "Non-Fav upload done. Failures: $FAILED"
+          [[ $FAILED -eq 0 ]]
+
+      - name: Upload to GoFile – Fav Girls (last)
+        if: ${{ !cancelled() }}     # still runs if an upload above failed
+        run: |
+          shopt -s nullglob
+          upload_with_retry() {
+            local file="$1"
+            local max=5
+            local delay=30
+            for attempt in $(seq 1 $max); do
+              echo "  Attempt $attempt/$max..."
+              RESULT=$(curl -s --max-time 300 -X POST \
+                "https://upload.gofile.io/uploadFile" \
+                -F "token=${{ secrets.GOFILE_TOKEN }}" \
+                -F "file=@${file}")
+              STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
+              if [[ "$STATUS" == "ok" ]]; then
+                echo "  ✔ Done: $file"
+                return 0
+              fi
+              echo "  ✘ Failed (status=$STATUS)"
+              if [[ $attempt -lt $max ]]; then
+                echo "  Retrying in ${delay}s..."
+                sleep $delay
+                delay=$((delay * 2))
+              fi
+            done
+            echo "  ✘ All $max attempts failed: $file"
+            return 1
+          }
+
+          FAILED=0
+          for f in *.zip; do
+            [[ "$f" != *"Fav Girls"* ]] && continue
+            echo "──────────────────────────────────────"
+            echo "Uploading (Fav Girls): $f"
+            upload_with_retry "$f" || FAILED=$((FAILED+1))
+          done
+          echo "══════════════════════════════════════"
+          echo "Fav Girls upload done. Failures: $FAILED"
+          [[ $FAILED -eq 0 ]]
