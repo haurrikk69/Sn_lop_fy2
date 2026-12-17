@@ -112,6 +112,13 @@ jobs:
             ${{ secrets.USERNAMES_MERO_FAMILY }} \
             -P "${{ steps.vars.outputs.D }} Mero Family"
 
+      - name: Download – badr Family
+        continue-on-error: true
+        run: |
+          snapchat-dl --sleep-interval 2 \
+            ${{ secrets.USERNAMES_BADR_FAMILY }} \
+            -P "${{ steps.vars.outputs.D }} badr Family"
+
       - name: Download – Fav Girls
         continue-on-error: true
         run: |
