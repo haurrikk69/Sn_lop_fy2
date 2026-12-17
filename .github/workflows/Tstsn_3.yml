@@ -1,4 +1,4 @@
-name: Sn Downloader
+name: Sn Downloader3
 
 on:
   workflow_dispatch:
