@@ -1,6 +1,18 @@
-"""The Main Snapchat Downloader Class (patched, v5).
+"""The Main Snapchat Downloader Class (patched, v6).
 
 Drop-in replacement for ``snapchat_dl/snapchat_dl.py`` of snapchat-dl 2.0.1.
+
+v6 = v5 + fixes for silently dropped snaps
+----------------------------------
+* New pages: a snap that already appeared earlier in the page is written as a
+  "$0:props:..." path, and a very long URL as a separate text row.  v5 could read
+  neither and dropped those snaps without a word.
+* The story list is never cut down to the summary's snapCount any more.
+* Fewer snaps than snapCount: the story's other pages are read and merged; if it
+  is still short, a warning says so.
+* Failed usernames and files get one more try at the end of the run.
+* 10 unreadable pages in a row: one pause and carry on (the 2nd time stops).
+Highlights and Spotlight are NOT downloaded (they never were).
 
 v4 = v3 + fast downloads
 ------------------------
@@ -62,6 +74,7 @@ import atexit
 import base64
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
 import random
@@ -102,7 +115,9 @@ MEDIA_TIMEOUT = (10, 60)  # same for media files
 TRIES = 3  # requests per username when Snapchat answers 403/429/5xx or nothing
 UNUSABLE_TRIES = 2  # requests per username when the page loads but has no usable data
 RETRY_WAIT = (4, 12)  # seconds to wait before try 2 and try 3
-MAX_CONSECUTIVE_FAILURES = 10  # usernames in a row with an unreadable page -> stop the run
+MAX_CONSECUTIVE_FAILURES = 10  # usernames in a row with an unreadable page -> pause once, then stop the run
+COOL_DOWN = 300  # length of that pause in seconds
+RETRY_PASS_WAIT = 30  # seconds before the last try of failed usernames and files
 MAX_UNVERIFIED_SNAPS = 300  # a story list that cannot be verified is not trusted above this size
 PAGE_GAP = (1.0, 2.0)  # seconds between two profile-page requests
 DOWNLOAD_WORKERS = max(1, _env_number("SNAPCHAT_DL_WORKERS", 24))  # parallel file downloads, shared by all usernames
@@ -137,7 +152,9 @@ _FLIGHT_CHUNK_RE = re.compile(
 )
 _ROW_HEAD_RE = re.compile(rb"([0-9a-fA-F]+):")
 _ROW_SIZED_RE = re.compile(rb"([ATOoUSsLlGgMmV])([0-9a-fA-F]+),")
-_ROW_REF_RE = re.compile(r"^\$(?:L|@)?([0-9a-fA-F]+)$")
+# "$1a" = row 1a.  "$1a:props:items:0" = a value inside row 1a (React writes an
+# object, e.g. a snap, that already appeared earlier in the page like this).
+_ROW_REF_RE = re.compile(r"^\$(?:L|@)?([0-9a-fA-F]+)((?::[^:]*)*)$")
 
 
 def _extract_next_data(html):
@@ -181,8 +198,11 @@ def _flight_rows(html):
         row_id, pos = head.group(1).decode("ascii").lower(), head.end()
 
         sized = _ROW_SIZED_RE.match(data, pos)
-        if sized:  # text/binary row "<tag><hex length>,<bytes>" - not needed, skip it
-            pos = sized.end() + int(sized.group(2), 16)
+        if sized:  # text/binary row "<tag><hex length>,<bytes>"
+            end = sized.end() + int(sized.group(2), 16)
+            if sized.group(1) == b"T":  # text over 1 KB (e.g. a long media URL) is stored like this
+                rows[row_id] = data[sized.end() : end].decode("utf-8", "replace")
+            pos = end
             continue
 
         newline = data.find(b"\n", pos)
@@ -216,13 +236,27 @@ def _unwrap(value):
     return value
 
 
-def _deref(value, rows):
-    """Follow a "$<hex>" row reference; anything else is returned unchanged."""
-    if isinstance(value, str) and rows:
-        ref = _ROW_REF_RE.match(value)
-        if ref and ref.group(1).lower() in rows:
-            return rows[ref.group(1).lower()]
-    return value
+def _deref(value, rows, depth=0):
+    """Follow a "$<row>" or "$<row>:key:key" reference; anything else is returned unchanged."""
+    if depth > 20 or not rows or not isinstance(value, str):
+        return value
+    ref = _ROW_REF_RE.match(value)
+    if not ref or ref.group(1).lower() not in rows:
+        return value
+    node = rows[ref.group(1).lower()]
+    for key in ref.group(2).split(":")[1:]:
+        node = _deref(node, rows, depth + 1)
+        if isinstance(node, list):
+            if node[:1] == ["$"]:  # a React element is ["$", type, key, props]
+                key = {"type": "1", "key": "2", "props": "3"}.get(key, key)
+            if not key.isdigit() or int(key) >= len(node):
+                return value
+            node = node[int(key)]
+        elif isinstance(node, dict) and key in node:
+            node = node[key]
+        else:
+            return value
+    return _deref(node, rows, depth + 1)
 
 
 def _as_int(value):
@@ -238,18 +272,38 @@ def _text(value):
     return value if isinstance(value, str) and not value.startswith("$") else ""
 
 
-def _media_item(item):
+def _media_item(item, rows):
     """{"kind","id","src",...} -> {"id","src","video"}; None if it is not a media item."""
     if not isinstance(item, dict):
         return None
-    src = item.get("src")
+    src = _deref(item.get("src"), rows)
     if isinstance(src, dict):
-        src = src.get("url") or src.get("value")
+        src = _deref(src.get("url") or src.get("value"), rows)
     if not isinstance(src, str) or not src.startswith(("http://", "https://")):
         return None
     kind = str(item.get("kind") or "").lower()
     video = kind == "video" or (kind != "image" and ".mp4" in src.split("?")[0].lower())
-    return {"id": _text(item.get("id")), "src": src, "video": video}
+    return {"id": _text(_deref(item.get("id"), rows)), "src": src, "video": video}
+
+
+def _item_keys(item):
+    return item["id"], item["src"]
+
+
+def _snap_keys(snap):
+    return snap["snapId"]["value"], snap["snapUrls"]["mediaUrl"]
+
+
+def _merge(base, extra, keys):
+    """``base`` plus the snaps of ``extra`` that it lacks (same id or same URL = same snap)."""
+    seen = {k for entry in base for k in keys(entry) if k}
+    merged = list(base)
+    for entry in extra:
+        found = [k for k in keys(entry) if k]
+        if not seen.intersection(found):
+            merged.append(entry)
+            seen.update(found)
+    return merged
 
 
 def _same_id(a, b):
@@ -266,7 +320,7 @@ def _find_profile(rows, username):
             profile = _deref(node.get("publicProfile"), rows)
             if not isinstance(profile, dict):
                 continue
-            name = _unwrap(profile.get("username"))
+            name = _unwrap(_deref(profile.get("username"), rows))
             if isinstance(name, str) and name.lower() == username.lower():
                 return profile
             first = first or profile
@@ -274,7 +328,7 @@ def _find_profile(rows, username):
 
 
 def _find_sequences(rows):
-    """Every ``sequence.items`` list of media in the page: [{items, parent, seq}]."""
+    """Every ``sequence.items`` list in the page: [{items, unread, highlight, parent}]."""
     found, seen = [], set()
     for row in rows.values():
         for node in _flight_walk(row):
@@ -284,25 +338,33 @@ def _find_sequences(rows):
             raw = _deref(seq.get("items"), rows)
             if not isinstance(raw, list):
                 continue
-            items = [m for m in (_media_item(_deref(i, rows)) for i in raw) if m]
-            if not items:
+            items, unread = [], []  # unread: entries that are not understood (for the log)
+            for entry in raw:
+                entry = _deref(entry, rows)
+                item = _media_item(entry, rows)
+                if item:
+                    items.append(item)
+                else:
+                    unread.append(sorted(entry)[:8] if isinstance(entry, dict) else str(entry)[:60])
+            if not items and not unread:
                 continue
-            key = (len(items), items[0]["src"], items[-1]["src"])
+            highlight = _is_highlight(node, seq, rows)
+            key = (highlight, len(unread), tuple(i["src"] for i in items))
             if key in seen:  # the same list appears again in another row
                 continue
             seen.add(key)
-            found.append({"items": items, "parent": node, "seq": seq})
+            found.append({"items": items, "unread": unread, "highlight": highlight, "parent": node})
     return found
 
 
-def _is_highlight(cand):
+def _is_highlight(parent, seq, rows):
     """True if a sequence belongs to a highlight / spotlight rather than the current story."""
-    for node in (cand["parent"], cand["seq"]):
+    for node in (parent, seq):
         base = str(node.get("snapPathBase") or "")
         if "highlight" in base or "spotlight" in base:
             return True
-    tile = cand["parent"].get("tile")
-    return isinstance(tile, dict) and "/highlight/" in str(tile.get("href", ""))
+    tile = _deref(parent.get("tile"), rows)
+    return isinstance(tile, dict) and "/highlight/" in str(_deref(tile.get("href", ""), rows))
 
 
 def _pick_story(cands, last, count):
@@ -310,35 +372,30 @@ def _pick_story(cands, last, count):
 
     ``last`` = id of the story's last snap, ``count`` = number of snaps (both
     from publicProfile.activeStory).  Returns (items, how) or (None, reason).
+    The chosen list is never shortened: the summary can lag behind the list.
     """
     ranked = []
     for cand in cands:
-        if _is_highlight(cand):
+        if cand["highlight"] or not cand["items"]:
             continue
         ids = [i["id"] for i in cand["items"]]
-        hit = next((n for n in range(len(ids) - 1, -1, -1) if _same_id(ids[n], last)), -1)
-        ranked.append(
-            {
-                "items": cand["items"],
-                "hit": hit,
-                "count_ok": bool(count) and len(ids) == count,
-                "at_end": hit == len(ids) - 1,
-            }
-        )
-    ranked.sort(key=lambda r: (r["hit"] >= 0, r["count_ok"], r["at_end"]), reverse=True)
+        hit = any(_same_id(i, last) for i in ids)
+        ranked.append((hit, bool(count) and len(ids) == count, len(ids), cand["items"]))
+    ranked.sort(key=lambda r: r[:3], reverse=True)
 
-    if ranked and (ranked[0]["hit"] >= 0 or ranked[0]["count_ok"]):
-        best = ranked[0]
-        items, hit = best["items"], best["hit"]
-        how = "id match" if hit >= 0 else "count match"
-        if count and len(items) > count:  # the list is longer than the story: cut it down
-            if hit < 0:
-                return None, "sequence is longer than the story and the last snap id was not found in it"
-            items = items[hit - count + 1 : hit + 1] if hit + 1 >= count else items[hit : hit + count]
-            how += ", cut to {} snaps".format(count)
+    if ranked and (ranked[0][0] or ranked[0][1]):
+        items = ranked[0][3]
+        how = "id match" if ranked[0][0] else "count match"
+        for other in ranked[1:]:  # a short list: add the lists that share snaps with it
+            if len(items) >= count:
+                break
+            keys = {k for i in items for k in _item_keys(i) if k}
+            if any(keys.intersection(_item_keys(i)) for i in other[3]):
+                items = _merge(items, other[3], _item_keys)
+                how += " + merged"
         return items, how
-    if len(ranked) == 1 and len(ranked[0]["items"]) <= MAX_UNVERIFIED_SNAPS:
-        return ranked[0]["items"], "only sequence in the page (not verified)"
+    if len(ranked) == 1 and ranked[0][2] <= MAX_UNVERIFIED_SNAPS:
+        return ranked[0][3], "only sequence in the page (not verified)"
     return None, "no sequence in the page matches the story summary"
 
 
@@ -377,8 +434,8 @@ def _story_diag(rows, meta, cands):
         ids = [i["id"] for i in cand["items"]]
         hit = any(_same_id(i, meta["last"]) for i in ids)
         parts.append(
-            "sequence(len={} has_last_id={} highlight={} parent_keys={})".format(
-                len(ids), hit, _is_highlight(cand), sorted(cand["parent"])[:8]
+            "sequence(len={} has_last_id={} highlight={} parent_keys={} unread={} {})".format(
+                len(ids), hit, cand["highlight"], sorted(cand["parent"])[:8], len(cand["unread"]), cand["unread"][:2]
             )
         )
     if not cands:
@@ -401,7 +458,10 @@ def _flight_story(rows, username, meta=None):
         if profile is None:
             return "unknown", [], None, None, "no publicProfile in the page"
         story = _deref(profile.get("activeStory"), rows)
-        if not isinstance(story, dict) or _unwrap(story.get("snapCount")) in (0, "0"):
+        if not isinstance(story, dict):
+            return "none", [], None, None, ""
+        story = {key: _deref(value, rows) for key, value in story.items()}
+        if _unwrap(story.get("snapCount")) in (0, "0"):
             return "none", [], None, None, ""
         posted = _as_int(story.get("postedAtMs"))
         posted = posted // 1000 if posted else None
@@ -416,6 +476,8 @@ def _flight_story(rows, username, meta=None):
     cands = _find_sequences(rows)
     items, how = _pick_story(cands, meta["last"], meta["count"])
     if items:
+        if len(items) < meta["count"]:
+            how += " | " + _story_diag(rows, meta, cands)
         return "items", items, meta["posted"], meta, how
     return "unknown", [], meta["posted"], meta, "{} | {}".format(how, _story_diag(rows, meta, cands))
 
@@ -457,11 +519,11 @@ def _snaps_from_items(items, posted_at):
     """
     story_time = posted_at or int(time.time())
     snaps = []
-    for number, item in enumerate(items, start=1):
+    for item in items:
         stamp = _id_time(item["id"], posted_at)
         snaps.append(
             {
-                "snapId": {"value": item["id"] or "snap{}".format(number)},
+                "snapId": {"value": item["id"] or hashlib.sha1(item["src"].encode("utf-8")).hexdigest()},
                 "snapUrls": {"mediaUrl": item["src"]},
                 "snapMediaType": 1 if item["video"] else 0,
                 "timestampInSec": {"value": str(stamp or story_time)},
@@ -537,6 +599,11 @@ class SnapchatDL:
         self._lock = threading.Lock()  # guards the statistics the download threads update
         self.sources = Counter()  # where the snap dates came from (all usernames)
         self._probe_logged = False  # already logged an example of a snap whose time could not be found?
+        self._expected = 0  # snaps Snapchat says the current username's story has (0 = unknown)
+        self._retry_users = []  # (username, statistic) to try once more at the end
+        self._failed_jobs = []  # files to try once more at the end
+        self._last_try = False  # True during that final pass
+        self._paused = False  # the one cool-down pause has been used
         self.stats = {
             "stories": 0,
             "snaps": 0,
@@ -546,6 +613,7 @@ class SnapchatDL:
             "failed_files": 0,
             "skipped_files": 0,
             "skipped_users": 0,
+            "missing_snaps": 0,
         }
         # ONE pool for all usernames: downloads overlap with fetching the next profile pages
         self._pool = concurrent.futures.ThreadPoolExecutor(
@@ -636,6 +704,26 @@ class SnapchatDL:
             return result
         return None
 
+    def _complete(self, username, result, meta):
+        """A page listed fewer snaps than the story has: read its other pages too and merge."""
+        self._expected = meta["count"] if meta else 0
+        snaps = result[0]
+        if len(snaps) >= self._expected:
+            return result
+        pages = ["/@{}/" + quote(meta["last"], safe="")] if meta["last"] else []
+        for page in pages + list(reversed(PAGE_PATHS)):
+            try:
+                response = self._get_page(BASE_URL + page.format(username), 2)
+            except requests.RequestException:
+                continue
+            if response.status_code == 200:
+                kind, more, _, _ = self._read_page(username, response.text or "", meta)
+                if kind == "ok":
+                    snaps = _merge(snaps, more[0], _snap_keys)
+            if len(snaps) >= self._expected:
+                break
+        return (snaps,) + tuple(result[1:])
+
     def _web_fetch_story(self, username):
         """Download user stories from Web.
 
@@ -651,6 +739,7 @@ class SnapchatDL:
         """
         meta, kind = None, "retry"
         self._note = "no response"
+        self._expected = 0
         for attempt in range(1, TRIES + 1):
             url = BASE_URL + PAGE_PATHS[(attempt - 1) % len(PAGE_PATHS)].format(username)
             response = None
@@ -669,11 +758,11 @@ class SnapchatDL:
                     kind, result, self._note, found = self._read_page(username, response.text or "")
                     meta = found or meta
                     if kind == "ok":
-                        return result
+                        return self._complete(username, result, meta)
                     if kind == "unusable":  # profile found, story not: try the story's own page
                         result = self._story_page(username, meta)
                         if result is not None:
-                            return result
+                            return self._complete(username, result, meta)
 
             if attempt >= (TRIES if kind == "retry" else UNUSABLE_TRIES):
                 break
@@ -805,6 +894,7 @@ class SnapchatDL:
                 batch.skipped += 1
             else:
                 batch.failed += 1
+                self._failed_jobs.append(job)
                 logger.error("[snapchat-dl] {} {}".format(os.path.basename(path), status))
             if batch.done < batch.total:
                 return
@@ -849,6 +939,8 @@ class SnapchatDL:
             self._consecutive_failures = 0  # Snapchat answered normally
             self.stats["missing"] += 1
             logger.warning("[snapchat-dl] {}: profile not found or not public ({})".format(username, self._note))
+            if not self._last_try and "publicProfile" in self._note:  # could be a block page
+                self._retry_users.append((username, "missing"))
             return False
         except APIResponseError:
             self._consecutive_failures += 1
@@ -858,7 +950,15 @@ class SnapchatDL:
                     username, self._consecutive_failures, self._note
                 )
             )
-            if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+            if not self._last_try:
+                self._retry_users.append((username, "unreadable"))
+            if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES and not self._last_try:
+                if not self._paused:
+                    self._paused = True
+                    self._consecutive_failures = 0
+                    logger.warning("[snapchat-dl] pausing {} s, then carrying on".format(COOL_DOWN))
+                    time.sleep(COOL_DOWN)
+                    return False
                 raise RuntimeError(
                     "Snapchat returned no usable page for {} usernames in a row - stopping this run "
                     "(see the [snapchat-dl] lines above for what the pages looked like).".format(
@@ -867,6 +967,15 @@ class SnapchatDL:
                 )
             return False
         self._consecutive_failures = 0
+
+        short = self._expected - len(stories)
+        if short > 0:
+            self.stats["missing_snaps"] += short
+            logger.warning(
+                "[snapchat-dl] ⚠ {}: story has {} snaps, only {} found - {}".format(
+                    username, self._expected, len(stories), self._note
+                )
+            )
 
         if len(stories) == 0:
             self.stats["no_story"] += 1
@@ -911,11 +1020,40 @@ class SnapchatDL:
         with self._lock:
             self.stats["stories"] += 1
         for job in jobs:
-            self._pool.submit(self._run_job, batch, job)
+            if self._last_try:  # the pool is already shut down at this point
+                self._run_job(batch, job)
+            else:
+                self._pool.submit(self._run_job, batch, job)
         return True
+
+    def _retry_pass(self):
+        """After all downloads: try failed usernames, then failed files, once more."""
+        if not (self._retry_users or self._failed_jobs) or self._out_of_time():
+            return
+        logger.info(
+            "[snapchat-dl] last try for {} usernames and {} files".format(len(self._retry_users), len(self._failed_jobs))
+        )
+        time.sleep(RETRY_PASS_WAIT)
+        self._last_try = True
+        self._consecutive_failures = 0
+        for username, stat in self._retry_users:
+            if self._out_of_time() or self._consecutive_failures >= 3:  # still blocked: give up
+                break
+            self.stats[stat] -= 1  # download() counts it again if it fails again
+            self.download(username)
+        for job in list(self._failed_jobs):
+            status, path, _ = self._download_safe(job)
+            if status in ("ok", "exists"):
+                self.stats["failed_files"] -= 1
+                self.stats["snaps"] += 1
+                logger.info("[snapchat-dl] recovered {}".format(os.path.basename(path)))
 
     def _summary(self):
         """One line per run, also on the workflow run's Summary page."""
+        try:
+            self._retry_pass()
+        except Exception as exc:  # never lose the summary line
+            logger.error("[snapchat-dl] last try stopped: {}: {}".format(exc.__class__.__name__, exc))
         stats = self.stats
         if sum(stats.values()) == 0:
             return
@@ -934,6 +1072,8 @@ class SnapchatDL:
             line += ", {} files and {} usernames skipped (time budget)".format(
                 stats["skipped_files"], stats["skipped_users"]
             )
+        if stats["missing_snaps"]:
+            line += ", ⚠ {} snaps listed by Snapchat but not found".format(stats["missing_snaps"])
         if self.sources:
             line += ", snap dates from: {}".format(
                 ", ".join("{} {}".format(name, count) for name, count in sorted(self.sources.items()))
