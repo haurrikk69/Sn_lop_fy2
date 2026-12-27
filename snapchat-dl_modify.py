@@ -2,6 +2,18 @@
 
 Drop-in replacement for ``snapchat_dl/snapchat_dl.py`` of snapchat-dl 2.0.1.
 
+v7 = v6 + nothing goes missing without the run saying so
+--------------------------------------------------------
+* "No story" is no longer believed from one page: the account is asked again.
+* A page whose story summary is missing, but which still lists the story's
+  snaps, is downloaded all the same.
+* Files are recognised by the whole snap id (v6 used its last 8 characters,
+  which are nearly the same for every snap).
+* Every username goes into a report.  The workflow runs this file itself:
+      python snapchat-dl_modify.py download "<group>" <sleep>   (names in $USERS)
+      python snapchat-dl_modify.py recheck    second look at anything doubtful
+      python snapchat-dl_modify.py check      fails if something is missing
+
 v6 = v5 + fixes for silently dropped snaps
 ----------------------------------
 * New pages: a snap that already appeared earlier in the page is written as a
@@ -79,6 +91,8 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -119,6 +133,11 @@ MAX_CONSECUTIVE_FAILURES = 10  # usernames in a row with an unreadable page -> p
 COOL_DOWN = 300  # length of that pause in seconds
 RETRY_PASS_WAIT = 30  # seconds before the last try of failed usernames and files
 MAX_UNVERIFIED_SNAPS = 300  # a story list that cannot be verified is not trusted above this size
+EMPTY_CHECKS = max(1, _env_number("SNAPCHAT_DL_EMPTY_CHECKS", 2))  # pages asked before "no story" is believed
+EXPECTED_CHECKS = 4  # the same for the accounts in SNAPCHAT_DL_EXPECT
+EMPTY_WAIT = 2  # seconds x try number between those requests
+EXPECTED = frozenset(n.lower() for n in re.split(r"[\s,\"'\\]+", os.environ.get("SNAPCHAT_DL_EXPECT", "")) if n)
+REPORT_FILE = os.environ.get("SNAPCHAT_DL_REPORT", "")  # what happened to each username
 PAGE_GAP = (1.0, 2.0)  # seconds between two profile-page requests
 DOWNLOAD_WORKERS = max(1, _env_number("SNAPCHAT_DL_WORKERS", 24))  # parallel file downloads, shared by all usernames
 MEDIA_RETRIES = 3  # tries per file (only for errors that can go away)
@@ -327,9 +346,13 @@ def _find_profile(rows, username):
     return first
 
 
-def _find_sequences(rows):
-    """Every ``sequence.items`` list in the page: [{items, unread, highlight, parent}]."""
-    found, seen = [], set()
+def _find_sequences(rows, username=""):
+    """Every ``sequence.items`` list in the page: [{items, unread, highlight, current, base, parent}].
+
+    ``current`` = the list's ``snapPathBase`` names this username, i.e. it is the
+    profile's running story (the other lists on a page have no such path).
+    """
+    found, seen = [], {}
     for row in rows.values():
         for node in _flight_walk(row):
             seq = _deref(node.get("sequence"), rows)
@@ -349,11 +372,16 @@ def _find_sequences(rows):
             if not items and not unread:
                 continue
             highlight = _is_highlight(node, seq, rows)
+            base = _text(_deref(node.get("snapPathBase") or seq.get("snapPathBase"), rows))
+            current = bool(username) and not highlight and username.lower() in base.lower()
             key = (highlight, len(unread), tuple(i["src"] for i in items))
             if key in seen:  # the same list appears again in another row
+                if current:
+                    seen[key].update(current=True, base=base)
                 continue
-            seen.add(key)
-            found.append({"items": items, "unread": unread, "highlight": highlight, "parent": node})
+            seen[key] = {"items": items, "unread": unread, "highlight": highlight,
+                         "current": current, "base": base, "parent": node}
+            found.append(seen[key])
     return found
 
 
@@ -367,12 +395,21 @@ def _is_highlight(parent, seq, rows):
     return isinstance(tile, dict) and "/highlight/" in str(_deref(tile.get("href", ""), rows))
 
 
+def _join(lists):
+    """Several story lists -> one, without repeats."""
+    merged = []
+    for items in lists:
+        merged = _merge(merged, items, _item_keys)
+    return merged
+
+
 def _pick_story(cands, last, count):
     """Choose the current story's snaps among the sequences of a page.
 
     ``last`` = id of the story's last snap, ``count`` = number of snaps (both
     from publicProfile.activeStory).  Returns (items, how) or (None, reason).
-    The chosen list is never shortened: the summary can lag behind the list.
+    A list marked ``current`` is the running story whatever its size.  The
+    chosen list is never shortened: the summary can lag behind the list.
     """
     ranked = []
     for cand in cands:
@@ -380,22 +417,24 @@ def _pick_story(cands, last, count):
             continue
         ids = [i["id"] for i in cand["items"]]
         hit = any(_same_id(i, last) for i in ids)
-        ranked.append((hit, bool(count) and len(ids) == count, len(ids), cand["items"]))
-    ranked.sort(key=lambda r: r[:3], reverse=True)
+        ranked.append((cand["current"], hit, bool(count) and len(ids) == count, len(ids), cand["items"]))
+    ranked.sort(key=lambda r: r[:4], reverse=True)
 
-    if ranked and (ranked[0][0] or ranked[0][1]):
-        items = ranked[0][3]
-        how = "id match" if ranked[0][0] else "count match"
+    if ranked and any(ranked[0][:3]):
+        current, hit, _, _, items = ranked[0]
+        how = "story list" if current else "id match" if hit else "count match"
+        if current:
+            items = _join([r[4] for r in ranked if r[0]])  # in case a long story comes in parts
         for other in ranked[1:]:  # a short list: add the lists that share snaps with it
             if len(items) >= count:
                 break
             keys = {k for i in items for k in _item_keys(i) if k}
-            if any(keys.intersection(_item_keys(i)) for i in other[3]):
-                items = _merge(items, other[3], _item_keys)
+            if any(keys.intersection(_item_keys(i)) for i in other[4]):
+                items = _merge(items, other[4], _item_keys)
                 how += " + merged"
         return items, how
-    if len(ranked) == 1 and ranked[0][2] <= MAX_UNVERIFIED_SNAPS:
-        return ranked[0][3], "only sequence in the page (not verified)"
+    if len(ranked) == 1 and ranked[0][3] <= MAX_UNVERIFIED_SNAPS:
+        return ranked[0][4], "only sequence in the page (not verified)"
     return None, "no sequence in the page matches the story summary"
 
 
@@ -434,8 +473,8 @@ def _story_diag(rows, meta, cands):
         ids = [i["id"] for i in cand["items"]]
         hit = any(_same_id(i, meta["last"]) for i in ids)
         parts.append(
-            "sequence(len={} has_last_id={} highlight={} parent_keys={} unread={} {})".format(
-                len(ids), hit, cand["highlight"], sorted(cand["parent"])[:8], len(cand["unread"]), cand["unread"][:2]
+            "sequence(len={} has_last_id={} highlight={} parent_keys={} path={!r} unread={} {})".format(
+                len(ids), hit, cand["highlight"], sorted(cand["parent"])[:8], cand["base"][:60], len(cand["unread"]), cand["unread"][:2]
             )
         )
     if not cands:
@@ -451,6 +490,7 @@ def _flight_story(rows, username, meta=None):
       "items"   - snaps found (``items``)
       "none"    - the profile has no active story
       "unknown" - profile / story not recognised (``note`` says why)
+      "broken"  - the story summary points to data that could not be read
     ``meta`` (from an earlier page of the same user) skips the profile lookup.
     """
     if meta is None:
@@ -458,11 +498,18 @@ def _flight_story(rows, username, meta=None):
         if profile is None:
             return "unknown", [], None, None, "no publicProfile in the page"
         story = _deref(profile.get("activeStory"), rows)
-        if not isinstance(story, dict):
-            return "none", [], None, None, ""
-        story = {key: _deref(value, rows) for key, value in story.items()}
-        if _unwrap(story.get("snapCount")) in (0, "0"):
-            return "none", [], None, None, ""
+        if isinstance(story, dict):
+            story = {key: _deref(value, rows) for key, value in story.items()}
+        if not isinstance(story, dict) or _unwrap(story.get("snapCount")) in (0, "0"):
+            # the summary says "no story": the page's own story list counts more
+            cands = _find_sequences(rows, username)
+            items = _join([c["items"] for c in cands if c["current"]])
+            if items:
+                return "items", items, None, {"last": "", "count": 0, "posted": None}, "list without a summary"
+            if isinstance(story, str) and _ROW_REF_RE.match(story):
+                return "broken", [], None, None, "activeStory points to data that could not be read"
+            paths = [c["base"] or "no path" for c in cands][:4]
+            return "none", [], None, None, "{} other list(s) {}".format(len(cands), paths)
         posted = _as_int(story.get("postedAtMs"))
         posted = posted // 1000 if posted else None
         if posted and abs(time.time() - posted) > 60 * 86400:  # not a plausible time
@@ -473,7 +520,7 @@ def _flight_story(rows, username, meta=None):
             "posted": posted,
         }
 
-    cands = _find_sequences(rows)
+    cands = _find_sequences(rows, username)
     items, how = _pick_story(cands, meta["last"], meta["count"])
     if items:
         if len(items) < meta["count"]:
@@ -561,6 +608,14 @@ def _fmt(timestamp, format_str):
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime(format_str)
 
 
+def _write_record(folder, username, result, tags=(), listed=0):
+    """One line of the report that the "recheck" and "check" commands read."""
+    if REPORT_FILE:
+        record = {"group": folder, "user": username, "result": result, "tags": sorted(tags), "listed": listed}
+        with open(REPORT_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+
 class _Batch:
     """Progress of one username's downloads (updated by the worker threads)."""
 
@@ -600,6 +655,8 @@ class SnapchatDL:
         self.sources = Counter()  # where the snap dates came from (all usernames)
         self._probe_logged = False  # already logged an example of a snap whose time could not be found?
         self._expected = 0  # snaps Snapchat says the current username's story has (0 = unknown)
+        self._html = ""  # last profile page of the current username
+        self._confirmed = True  # False: "no story" could not be double-checked
         self._retry_users = []  # (username, statistic) to try once more at the end
         self._failed_jobs = []  # files to try once more at the end
         self._last_try = False  # True during that final pass
@@ -667,9 +724,17 @@ class SnapchatDL:
         except Exception as exc:  # best-effort parser: never let it crash the run
             return "unusable", None, "could not decode the page: {}: {}".format(exc.__class__.__name__, exc), meta
 
+        if state == "broken":
+            return "unusable", None, note, None
         if state == "none":
-            return "ok", ([], {"username": username}, [], []), "new page format, no active story", None
+            return "ok", ([], {"username": username}, [], []), "new page format, no active story, " + note, None
         if state == "items":
+            if note == "list without a summary":  # say so: worth a look if the numbers seem odd
+                logger.warning(
+                    "[snapchat-dl] ⚠ {}: no story summary on the page, took its story list ({} snaps)".format(
+                        username, len(items)
+                    )
+                )
             snaps = _snaps_from_items(items, posted_at)
             return "ok", (snaps, {"username": username}, [], []), "new page format ({})".format(note), meta
         if meta is None:
@@ -722,7 +787,55 @@ class SnapchatDL:
                     snaps = _merge(snaps, more[0], _snap_keys)
             if len(snaps) >= self._expected:
                 break
+        if not snaps:  # there is a story but none of it could be read: that is not "no story"
+            raise APIResponseError
         return (snaps,) + tuple(result[1:])
+
+    def _confirm_empty(self, username, result):
+        """A page said "no story": ask again (other address, other browser) before believing it.
+
+        Returns (result, summary of the story if one turned up).
+        """
+        checks = EXPECTED_CHECKS if username.lower() in EXPECTED else EMPTY_CHECKS
+        note, answered = self._note, 1
+        for attempt in range(2, checks + 1):
+            time.sleep(EMPTY_WAIT * (attempt - 1) + random.uniform(0, 1))
+            url = BASE_URL + PAGE_PATHS[(attempt - 1) % len(PAGE_PATHS)].format(username)
+            try:
+                response = self._get_page(url, attempt)
+            except requests.RequestException:
+                continue
+            if response.status_code != 200:
+                continue
+            kind, other, other_note, meta = self._read_page(username, response.text or "")
+            if kind == "unusable" and meta:  # this page does announce a story
+                other = self._story_page(username, meta)
+                if other is None:
+                    raise APIResponseError
+                kind, other_note = "ok", self._note
+            if kind != "ok":
+                continue
+            answered += 1
+            if other[0]:
+                logger.warning(
+                    "[snapchat-dl] ⚠ {}: first page had no story, check {} found {} snaps".format(
+                        username, attempt, len(other[0])
+                    )
+                )
+                self._note = other_note
+                return other, meta
+        self._confirmed = checks == 1 or answered > 1
+        self._note = "{} | {} of {} pages answered".format(note, answered, checks)
+        return result, None
+
+    def _record(self, username, result, tags=(), listed=0):
+        """Note what happened; keep the page of an expected account that did not work."""
+        if username.lower() in EXPECTED and result != "ok" and self._html:
+            folder = os.path.join(self.directory_prefix, "_debug")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, username + ".html"), "w", encoding="utf-8", errors="replace") as handle:
+                handle.write(self._html)
+        _write_record(self.directory_prefix, username, result, tags, listed)
 
     def _web_fetch_story(self, username):
         """Download user stories from Web.
@@ -740,6 +853,7 @@ class SnapchatDL:
         meta, kind = None, "retry"
         self._note = "no response"
         self._expected = 0
+        self._confirmed = True
         for attempt in range(1, TRIES + 1):
             url = BASE_URL + PAGE_PATHS[(attempt - 1) % len(PAGE_PATHS)].format(username)
             response = None
@@ -755,9 +869,13 @@ class SnapchatDL:
                 if code in (403, 429) or code >= 500:
                     kind, self._note = "retry", "HTTP {}".format(code)
                 else:
-                    kind, result, self._note, found = self._read_page(username, response.text or "")
+                    self._html = response.text or ""
+                    kind, result, self._note, found = self._read_page(username, self._html)
                     meta = found or meta
                     if kind == "ok":
+                        if not result[0]:  # one page saying "no story" is not enough
+                            result, found = self._confirm_empty(username, result)
+                            meta = found or meta
                         return self._complete(username, result, meta)
                     if kind == "unusable":  # profile found, story not: try the story's own page
                         result = self._story_page(username, meta)
@@ -792,10 +910,8 @@ class SnapchatDL:
 
     @staticmethod
     def _existing(job):
-        """A non-empty copy of this snap in any day folder (from an earlier run), or None."""
-        name = glob.escape("{:03d}_".format(job["index"])) + "*" + glob.escape(
-            "_{}_{}.{}".format(job["tag"], job["username"], job["ext"])
-        )
+        """A non-empty copy of this snap in any day folder (from an earlier pass), or None."""
+        name = "*_" + glob.escape("{}_{}.{}".format(job["tag"], job["username"], job["ext"]))
         for path in glob.glob(os.path.join(glob.escape(job["base"]), "*", name)):
             if os.path.isfile(path) and os.path.getsize(path) > 0:
                 return path
@@ -858,8 +974,10 @@ class SnapchatDL:
                             handle.write(chunk)
                             if time.monotonic() - started > FILE_MAX_SECONDS:
                                 raise requests.Timeout("file took longer than {} s".format(FILE_MAX_SECONDS))
-                if os.path.getsize(part) == 0:
-                    raise OSError("empty file")
+                size, length = os.path.getsize(part), response.headers.get("Content-Length", "")
+                encoded = response.headers.get("Content-Encoding")
+                if size == 0 or (length.isdigit() and not encoded and size != int(length)):
+                    raise OSError("incomplete file: {} of {} bytes".format(size, length or "?"))
                 os.replace(part, final)
                 time.sleep(self.sleep_interval)  # rate limiting
                 return "ok", final, source
@@ -926,8 +1044,21 @@ class SnapchatDL:
         Returns:
             [bool]: True if a story was found and queued
         """
+        self._html = ""
+        try:
+            return self._download(username)
+        except RuntimeError:  # the deliberate stop when Snapchat blocks every page
+            raise
+        except Exception as exc:  # one broken username must not stop the rest
+            logger.error("[snapchat-dl] {} skipped: {}: {}".format(username, exc.__class__.__name__, exc))
+            self.stats["unreadable"] += 1
+            self._record(username, "unreadable")
+            return False
+
+    def _download(self, username):
         if self._out_of_time():
             self.stats["skipped_users"] += 1
+            self._record(username, "skipped")
             if not self._budget_logged:
                 self._budget_logged = True
                 logger.warning("[snapchat-dl] time budget used up - skipping the remaining usernames of this run")
@@ -938,6 +1069,7 @@ class SnapchatDL:
         except UserNotFoundError:
             self._consecutive_failures = 0  # Snapchat answered normally
             self.stats["missing"] += 1
+            self._record(username, "not_found" if self._note == "HTTP 404" else "no_profile")
             logger.warning("[snapchat-dl] {}: profile not found or not public ({})".format(username, self._note))
             if not self._last_try and "publicProfile" in self._note:  # could be a block page
                 self._retry_users.append((username, "missing"))
@@ -945,6 +1077,7 @@ class SnapchatDL:
         except APIResponseError:
             self._consecutive_failures += 1
             self.stats["unreadable"] += 1
+            self._record(username, "unreadable")
             logger.error(
                 "[snapchat-dl] {} skipped: no usable data from Snapchat ({} in a row) - {}".format(
                     username, self._consecutive_failures, self._note
@@ -979,13 +1112,15 @@ class SnapchatDL:
 
         if len(stories) == 0:
             self.stats["no_story"] += 1
+            self._record(username, "no_story" if self._confirmed else "unconfirmed")
             if self.quiet is False:
-                logger.info("\033[91m{}\033[0m has no stories".format(username))
+                logger.info("\033[91m{}\033[0m has no stories ({})".format(username, self._note))
             return False
 
         if self.limit_story > -1:
             stories = stories[0 : self.limit_story]
 
+        stories = list({str(m["snapId"]["value"]): m for m in stories}.values())  # one file per snap
         logger.info("[+] {} has {} stories".format(username, len(stories)))
 
         # chronological order (stable: snaps without a time of their own keep the page order)
@@ -999,9 +1134,9 @@ class SnapchatDL:
                 "url": media["snapUrls"]["mediaUrl"],
                 "base": os.path.join(self.directory_prefix, username),
                 "index": index,
-                "tag": re.sub(r"[^A-Za-z0-9_-]", "_", snap_id[-8:]) or "snap",  # last 8 chars: keeps names short
+                "tag": hashlib.sha1(snap_id.encode("utf-8")).hexdigest()[:10],  # from the whole id
                 "username": username,
-                "ext": MEDIA_TYPE[media["snapMediaType"]],
+                "ext": MEDIA_TYPE[1 if media["snapMediaType"] else 0],
                 "ts": int(media["timestampInSec"]["value"]),
                 "tsrc": media.get("_tsrc", "page"),  # where the time came from: page / id / story
                 "posted": media.get("_posted"),  # the story's own time, if the page gave one
@@ -1016,6 +1151,7 @@ class SnapchatDL:
 
             jobs.append(job)
 
+        self._record(username, "ok", [job["tag"] for job in jobs], self._expected)
         batch = _Batch(username, len(jobs))
         with self._lock:
             self.stats["stories"] += 1
@@ -1087,3 +1223,121 @@ class SnapchatDL:
                     handle.write("- **{}**: {}\n".format(group, line))
             except OSError:
                 pass
+
+
+# --------------------------------------------------------------------------- #
+# Workflow commands (only when this file is run directly, see the top)
+# --------------------------------------------------------------------------- #
+_SNAP_FILE_RE = re.compile(r"^\d+_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_([0-9a-f]{10})_.+\.(?:jpg|mp4)$")
+
+
+def _run_cli(folder, names, sleep):
+    return subprocess.call(["snapchat-dl", "--sleep-interval", str(sleep), *names, "-P", folder])
+
+
+def _load_report():
+    """{(folder, username): record}.  Later lines win and snap tags add up."""
+    users = {}
+    if os.path.isfile(REPORT_FILE):
+        with open(REPORT_FILE, encoding="utf-8") as handle:
+            for line in handle:
+                new = json.loads(line)
+                key = (new["group"], new["user"])
+                old = users.get(key)
+                if old:
+                    if old["result"] == "ok" or new["result"] == "configured":  # a failed 2nd look undoes nothing
+                        new["result"] = old["result"]
+                    new["tags"] = sorted(set(old["tags"]) | set(new["tags"]))
+                    new["listed"] = max(old["listed"], new["listed"])
+                users[key] = new
+    for (folder, user), record in users.items():  # compare with what is really on disk
+        paths = glob.glob(os.path.join(glob.escape(os.path.join(folder, user)), "*", "*"))
+        matches = (_SNAP_FILE_RE.match(os.path.basename(p)) for p in paths if os.path.getsize(p) > 0)
+        have = {m.group(1) for m in matches if m}
+        record["files"] = len(have)
+        record["lost"] = len(set(record["tags"]) - have)
+        record["short"] = max(0, record["listed"] - len(record["tags"]))
+    return users
+
+
+def _recheck():
+    """Run the downloader again for every account that is empty, short, failed or unchecked."""
+    before, todo = _load_report(), {}
+    for (folder, user), record in before.items():
+        if record["result"] not in ("ok", "not_found") or record["lost"] or record["short"]:
+            todo.setdefault(folder, []).append(user)
+    os.environ["SNAPCHAT_DL_EMPTY_CHECKS"] = "1"  # this run already is the second look
+    for folder, names in todo.items():
+        print("Second look at {} accounts of {}".format(len(names), os.path.basename(folder)), flush=True)
+        _run_cli(folder, names, 1)
+    gained = [
+        "{} +{}".format(user, record["files"] - before[folder, user]["files"])
+        for (folder, user), record in _load_report().items()
+        if record["files"] > before[folder, user]["files"]
+    ]
+    print("The second look added snaps for: {}".format(", ".join(gained) or "nobody"))
+    return 0
+
+
+def _check():
+    """Compare every username and every listed snap with the files on disk."""
+    report = _load_report()
+    errors, warnings, notes = {}, {}, {}
+    for (folder, user), record in sorted(report.items()):
+        result, files = record["result"], record["files"]
+        name = "{} ({})".format(user, os.path.basename(folder).split(" ", 1)[-1])
+        counts = "{} {}/{}".format(name, files, max(record["listed"], len(record["tags"])))
+        if record["lost"]:
+            errors.setdefault("Listed files that did not download", []).append(counts)
+        elif result in ("configured", "unreadable", "skipped"):
+            errors.setdefault("Accounts that could not be checked", []).append(name)
+        elif user.lower() in EXPECTED and (not files or record["short"]):
+            errors.setdefault("Expected accounts empty or short", []).append(counts)
+        elif record["short"]:
+            warnings.setdefault("Snapchat counts more snaps than its page gives", []).append(counts)
+        elif result == "unconfirmed":
+            warnings.setdefault("No story but the double-check failed", []).append(name)
+        elif result == "no_profile":
+            warnings.setdefault("No public profile on the page", []).append(name)
+        elif result == "no_story":
+            notes.setdefault("No public story", []).append(name)
+        elif result == "not_found":
+            notes.setdefault("Username not found (404)", []).append(name)
+    unknown = EXPECTED - {user.lower() for _, user in report}
+    if unknown:
+        errors["Expected accounts that are in no group list"] = sorted(unknown)
+    if not report:
+        errors["Nothing was checked"] = ["no report was written"]
+
+    text = "## Completeness check\n\n{} accounts, {} snap files, {} problems\n".format(
+        len(report), sum(r["files"] for r in report.values()), sum(map(len, errors.values()))
+    )
+    for box in (errors, warnings, notes):
+        for title, names in box.items():
+            text += "\n### {} ({})\n\n{}\n".format(title, len(names), ", ".join(names))
+    print(text, flush=True)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(text)
+    for level, box in (("error", errors), ("warning", warnings)):
+        for title, names in box.items():
+            print("::{} title={}::{}".format(level, title, ", ".join(names)))
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["download"]:
+        group_folder = "{} {}".format(os.environ["D"], sys.argv[2])
+        usernames = list(dict.fromkeys(n for n in re.split(r"[\s,\"'\\]+", os.environ.get("USERS", "")) if n))
+        if not usernames:
+            print("::warning::No usernames for " + sys.argv[2])
+            sys.exit(0)
+        for name in usernames:
+            _write_record(os.path.abspath(group_folder), name, "configured")
+        sys.exit(_run_cli(group_folder, usernames, sys.argv[3]))
+    if sys.argv[1:] == ["recheck"]:
+        sys.exit(_recheck())
+    if sys.argv[1:] == ["check"]:
+        sys.exit(_check())
+    sys.exit('usage: download "<group>" <sleep> | recheck | check')
