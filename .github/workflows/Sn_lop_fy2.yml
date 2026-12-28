@@ -7,26 +7,32 @@ jobs:
   snap-dl:
     runs-on: ubuntu-24.04     # pinned: the WARP package below is built for 24.04 (noble)
     timeout-minutes: 340      # Just under GitHub's 6-hour hard limit
+    env:
+      SNAPCHAT_DL_REPORT: sn_report.jsonl     # what happened to every username
+      # Optional secret: accounts that post every day (space separated).
+      # The run turns red if one of them comes back empty or short.
+      SNAPCHAT_DL_EXPECT: ${{ secrets.USERNAMES_EXPECTED }}
 
     steps:
       # ── Setup ────────────────────────────────────────────────────────────────
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - name: Set date prefix
-        id: vars
-        run: echo "D=$(date -d 'yesterday' +'%d%m%y')" >> "$GITHUB_OUTPUT"
-        # Uses yesterday's date — e.g. if today is 170726, D=160726
-        # To hard-code: echo "D=160726" >> "$GITHUB_OUTPUT"
+      - name: Set date prefix and time budget
+        run: |
+          # yesterday's date, e.g. run on 170726 -> D=160726  (to hard-code: echo "D=160726")
+          echo "D=$(date -d 'yesterday' +'%d%m%y')" >> "$GITHUB_ENV"
+          # start no new downloads after 4.5 h, so there is still time to zip and upload
+          echo "SNAPCHAT_DL_DEADLINE=$(( $(date +%s) + 16200 ))" >> "$GITHUB_ENV"
 
       - name: Install snapchat-dl
-        run: pip install snapchat-dl curl_cffi --quiet
+        run: pip install snapchat-dl==2.0.1 curl_cffi --quiet
 
       - name: Patch snapchat_dl module with modified version
         run: |
@@ -107,66 +113,73 @@ jobs:
 
       - name: Download – Mero Family
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 2 \
-            ${{ secrets.USERNAMES_MERO_FAMILY }} \
-            -P "${{ steps.vars.outputs.D }} Mero Family"
+        env:
+          USERS: ${{ secrets.USERNAMES_MERO_FAMILY }}
+        run: python snapchat-dl_modify.py download "Mero Family" 2
 
       - name: Download – badr Family
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 2 \
-            ${{ secrets.USERNAMES_BADR_FAMILY }} \
-            -P "${{ steps.vars.outputs.D }} badr Family"
+        env:
+          USERS: ${{ secrets.USERNAMES_BADR_FAMILY }}
+        run: python snapchat-dl_modify.py download "badr Family" 2
 
       - name: Download – Fav Girls
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 4 \
-            ${{ secrets.USERNAMES_FAV_GIRLS }} \
-            -P "${{ steps.vars.outputs.D }} Fav Girls"
+        env:
+          USERS: ${{ secrets.USERNAMES_FAV_GIRLS }}
+        run: python snapchat-dl_modify.py download "Fav Girls" 4
 
       - name: Download – Girls
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 2 \
-            ${{ secrets.USERNAMES_GIRLS }} \
-            -P "${{ steps.vars.outputs.D }} Girls"
+        env:
+          USERS: ${{ secrets.USERNAMES_GIRLS }}
+        run: python snapchat-dl_modify.py download "Girls" 2
 
       - name: Download – ARAB Femboy
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 2 \
-            ${{ secrets.USERNAMES_ARAB_FEMBOY }} \
-            -P "${{ steps.vars.outputs.D }} ARAB Femboy"
+        env:
+          USERS: ${{ secrets.USERNAMES_ARAB_FEMBOY }}
+        run: python snapchat-dl_modify.py download "ARAB Femboy" 2
 
       - name: Download – skinnysmalls
         continue-on-error: true
-        run: |
-          snapchat-dl --sleep-interval 2 \
-            ${{ secrets.USERNAMES_SKINNYSMALLS }} \
-            -P "${{ steps.vars.outputs.D }} skinnysmalls"
+        env:
+          USERS: ${{ secrets.USERNAMES_SKINNYSMALLS }}
+        run: python snapchat-dl_modify.py download "skinnysmalls" 2
+
+      - name: Second look at empty, short and failed accounts
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python snapchat-dl_modify.py recheck
 
       # ── Post-processing ───────────────────────────────────────────────────────
 
       - name: Disk space after downloads
+        if: ${{ !cancelled() }}
         run: df -h .
 
-      - name: List downloaded folders
-        run: |
-          echo "=== Folders found ==="
-          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*"
-
       - name: Zip downloaded folders
+        if: ${{ !cancelled() }}
         run: |
-          find . -maxdepth 1 -type d -name "*${{ steps.vars.outputs.D }}*" \
-            -exec zip -rq "{}.zip" "{}" \;
+          shopt -s nullglob
+          FAILED=0
+          for dir in "$D "*/; do
+            dir="${dir%/}"
+            # -T reads the finished zip back to make sure it is intact
+            zip -rq "$dir.zip" "$dir" && zip -Tq "$dir.zip" || { echo "::error::Bad zip: $dir"; FAILED=1; }
+          done
           echo "=== ZIPs created ==="
-          ls -lh *.zip 2>/dev/null || { echo "::error::Nothing was downloaded, no zip files"; exit 1; }
+          ZIPS=(*.zip)
+          (( ${#ZIPS[@]} )) || { echo "::error::Nothing was downloaded, no zip files"; exit 1; }
+          ls -lh "${ZIPS[@]}"
+          exit $FAILED
 
       # ── GoFile Upload ─────────────────────────────────────────────────────────
 
-      - name: Upload to GoFile – all groups except Fav Girls
+      - name: Upload to GoFile (Fav Girls last)
+        if: ${{ !cancelled() }}
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
         run: |
           shopt -s nullglob
           upload_with_retry() {
@@ -175,9 +188,10 @@ jobs:
             local delay=30
             for attempt in $(seq 1 $max); do
               echo "  Attempt $attempt/$max..."
-              RESULT=$(curl -s --max-time 300 -X POST \
+              # no total time limit (big zips); give up only if nothing moves for 10 minutes
+              RESULT=$(curl -s --connect-timeout 30 --speed-limit 1000 --speed-time 600 -X POST \
                 "https://upload.gofile.io/uploadFile" \
-                -F "token=${{ secrets.GOFILE_TOKEN }}" \
+                -F "token=$GOFILE_TOKEN" \
                 -F "file=@${file}")
               STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
               if [[ "$STATUS" == "ok" ]]; then
@@ -191,58 +205,27 @@ jobs:
                 delay=$((delay * 2))
               fi
             done
-            echo "  ✘ All $max attempts failed: $file"
+            echo "::error::All $max upload attempts failed: $file"
             return 1
           }
 
+          FILES=()
+          for f in *.zip; do [[ "$f" == *"Fav Girls"* ]] || FILES+=("$f"); done
+          for f in *"Fav Girls"*.zip; do FILES+=("$f"); done
+
           FAILED=0
-          for f in *.zip; do
-            [[ "$f" == *"Fav Girls"* ]] && continue
+          for f in "${FILES[@]}"; do
             echo "──────────────────────────────────────"
             echo "Uploading: $f"
             upload_with_retry "$f" || FAILED=$((FAILED+1))
           done
           echo "══════════════════════════════════════"
-          echo "Non-Fav upload done. Failures: $FAILED"
+          echo "Upload done: ${#FILES[@]} zips, $FAILED failed"
           [[ $FAILED -eq 0 ]]
 
-      - name: Upload to GoFile – Fav Girls (last)
-        if: ${{ !cancelled() }}     # still runs if an upload above failed
-        run: |
-          shopt -s nullglob
-          upload_with_retry() {
-            local file="$1"
-            local max=5
-            local delay=30
-            for attempt in $(seq 1 $max); do
-              echo "  Attempt $attempt/$max..."
-              RESULT=$(curl -s --max-time 300 -X POST \
-                "https://upload.gofile.io/uploadFile" \
-                -F "token=${{ secrets.GOFILE_TOKEN }}" \
-                -F "file=@${file}")
-              STATUS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null)
-              if [[ "$STATUS" == "ok" ]]; then
-                echo "  ✔ Done: $file"
-                return 0
-              fi
-              echo "  ✘ Failed (status=$STATUS)"
-              if [[ $attempt -lt $max ]]; then
-                echo "  Retrying in ${delay}s..."
-                sleep $delay
-                delay=$((delay * 2))
-              fi
-            done
-            echo "  ✘ All $max attempts failed: $file"
-            return 1
-          }
+      # ── Verification ──────────────────────────────────────────────────────────
 
-          FAILED=0
-          for f in *.zip; do
-            [[ "$f" != *"Fav Girls"* ]] && continue
-            echo "──────────────────────────────────────"
-            echo "Uploading (Fav Girls): $f"
-            upload_with_retry "$f" || FAILED=$((FAILED+1))
-          done
-          echo "══════════════════════════════════════"
-          echo "Fav Girls upload done. Failures: $FAILED"
-          [[ $FAILED -eq 0 ]]
+      # Red run = something is missing. The list is on the run's Summary page.
+      - name: Completeness check
+        if: ${{ !cancelled() }}
+        run: python snapchat-dl_modify.py check
